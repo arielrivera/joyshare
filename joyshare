@@ -8,6 +8,8 @@
 #   ./joyshare status                   What is running, and whether it is healthy
 #   ./joyshare logs [web|worker|tunnel|caddy]   Follow what it is doing (Ctrl+C to leave)
 #   ./joyshare test                     Run the automated tests
+#   ./joyshare rollback [VERSION]       List the versions kept on this computer, or go back to one without rebuilding
+#   ./joyshare cleanup [--yes]          Free disk space once: old versions, leftover images, build cache, unused volumes
 #
 #   ./joyshare backup [--with-videos]   Pack everything joyshare knows into one file in ./backups
 #   ./joyshare restore FILE [--yes]     Replace all joyshare data with a file made by "backup"
@@ -85,6 +87,110 @@ stray_tunnel() {
   done <<<"$others"
 }
 
+# ---------- keeping Docker running (part of "self-update", which runs every minute) ----------
+# When Docker stops (it crashed, or Docker Desktop quit), joyshare is down and can't send alerts itself: its
+# settings are in the database, inside Docker. So the helper starts Docker again by itself and tells the admin.
+# A copy of the ntfy settings is kept here while the app runs, to send "joyshare is down" if starting fails.
+STOPPED=".stopped-by-hand"   # written by "./joyshare stop": leave Docker alone until "start"
+DOCKER_DOWN=".docker-down"   # while Docker is down: "SINCE TRIES LAST ALERTED" (seconds, count, seconds, 0/1/2 = back)
+ALERT_COPY=".alert-config"   # ntfy address, token and the ready alert, from "app.cli alert-config"; private
+DOCKER_GRACE=120             # Docker Desktop restarting for its own update takes about this long: wait it out
+DOCKER_TRIES=3               # starts tried before asking the admin (keep equal to DOCKER_TRIES in app/cli.py)
+DOCKER_RETRY=300             # seconds between starts
+
+# Whether Docker answers. Docker Desktop half-started can hang, so give up after 20 seconds.
+engine_up() {
+  $ENGINE info >/dev/null 2>&1 &
+  local pid=$! i
+  for i in $(seq 100); do
+    kill -0 "$pid" 2>/dev/null || { wait "$pid"; return; }
+    sleep 0.2
+  done
+  kill "$pid" 2>/dev/null; return 1
+}
+
+start_engine() {
+  if [[ "$(uname)" == "Darwin" ]]; then
+    if [[ "$ENGINE" == podman ]]; then podman machine start >/dev/null 2>&1; else open -g -a Docker; fi
+  else
+    # Docker is a system service on Linux: systemd restarts it after a crash by itself. Starting it after
+    # someone stopped it needs root, which works here only if sudo is allowed without a password.
+    sudo -n systemctl start docker >/dev/null 2>&1
+  fi
+}
+
+# Sends the saved "joyshare is down" alert straight to ntfy (the app can't, it is down too).
+alert_down() {
+  [[ -s "$ALERT_COPY" ]] || return 0
+  local url token body
+  url="$(sed -n 1p "$ALERT_COPY")"; token="$(sed -n 2p "$ALERT_COPY")"; body="$(sed -n 3p "$ALERT_COPY")"
+  if [[ -n "$token" ]]; then
+    curl -fsS -m 10 -H "Content-Type: application/json" -H "Authorization: Bearer $token" -d "$body" "$url" >/dev/null 2>&1 || true
+  else
+    curl -fsS -m 10 -H "Content-Type: application/json" -d "$body" "$url" >/dev/null 2>&1 || true
+  fi
+}
+
+# Returns 1 while Docker is down, so self-update stops for this minute (nothing can be built or tested then).
+docker_watch() {
+  local now since=0 tries=0 last=0 alerted=0 host
+  now="$(date +%s)"; host="$(hostname -s)"
+  mkdir -p logs
+  if engine_up; then
+    if [[ -f "$DOCKER_DOWN" ]]; then
+      read -r since tries last alerted < "$DOCKER_DOWN" || true
+      # Docker answers again. Tell the admin through the app once it runs (it starts in about a minute).
+      if (( tries == 0 && now - since < DOCKER_GRACE )); then
+        rm -f "$DOCKER_DOWN"   # a short hiccup that fixed itself: not worth an alert
+      elif $COMPOSE exec -T web python -m app.cli docker-back "$host" "$(( (now - since + 59) / 60 ))" >/dev/null 2>&1; then
+        note "Docker runs again and joyshare is back (down about $(( (now - since + 59) / 60 )) minutes)." >> "$AUTO_LOG"
+        rm -f "$DOCKER_DOWN"
+      elif (( alerted != 2 )); then
+        printf '%s %s %s 2\n' "$since" "$tries" "$now" > "$DOCKER_DOWN"   # 2: Docker is back, waiting for the app
+      elif (( now - last > 600 )); then
+        rm -f "$DOCKER_DOWN"   # the app didn't come up within 10 minutes; the site check (Uptime Kuma) covers that
+      fi
+    fi
+    # Keep the copy of the alert settings current (at most once an hour). Exit 3 means alerts are off: keep an
+    # empty copy. Any other failure means the app isn't up yet: keep the old copy and try next minute.
+    if [[ ! -f "$ALERT_COPY" || -n "$(find "$ALERT_COPY" -mmin +60 2>/dev/null)" ]]; then
+      local rc=0
+      (umask 077; $COMPOSE exec -T web python -m app.cli alert-config "$host" > "$ALERT_COPY.new" 2>/dev/null) || rc=$?
+      if (( rc == 0 )); then mv -f "$ALERT_COPY.new" "$ALERT_COPY"
+      elif (( rc == 3 )); then mv -f "$ALERT_COPY.new" "$ALERT_COPY"; : > "$ALERT_COPY"
+      else rm -f "$ALERT_COPY.new"; fi
+    fi
+    return 0
+  fi
+
+  [[ -f "$STOPPED" ]] && { rm -f "$DOCKER_DOWN"; return 1; }   # joyshare was stopped on purpose: Docker off is fine
+  if [[ ! -f "$DOCKER_DOWN" ]]; then
+    printf '%s 0 0 0\n' "$now" > "$DOCKER_DOWN"
+    note "Docker isn't answering. Starting it again if it stays that way for $(( DOCKER_GRACE / 60 )) minutes." >> "$AUTO_LOG"
+    return 1
+  fi
+  read -r since tries last alerted < "$DOCKER_DOWN" || true
+  (( now - since < DOCKER_GRACE )) && return 1
+  if (( tries < DOCKER_TRIES )); then
+    (( now - last < DOCKER_RETRY )) && return 1
+    tries=$(( tries + 1 ))
+    note "Starting Docker (try $tries of $DOCKER_TRIES)…" >> "$AUTO_LOG"
+    start_engine || true
+    printf '%s %s %s %s\n' "$since" "$tries" "$now" "$alerted" > "$DOCKER_DOWN"
+    return 1
+  fi
+  # Every try failed (or this computer can't start Docker by itself): ask the admin, once.
+  if (( alerted == 0 )) && (( now - last >= DOCKER_RETRY )); then
+    note "Docker didn't start after $DOCKER_TRIES tries. Sent the admin a \"joyshare is down\" alert." >> "$AUTO_LOG"
+    alert_down
+    alerted=1
+  fi
+  # Keep trying now and then, quietly.
+  if (( now - last >= 30 * 60 )); then start_engine || true; last="$now"; fi
+  printf '%s %s %s %s\n' "$since" "$tries" "$last" "$alerted" > "$DOCKER_DOWN"
+  return 1
+}
+
 # ---------- updating by itself (see "autoupdate" and "self-update" below) ----------
 AUTO_LOG="logs/autoupdate.log"
 AUTO_MARK=".autoupdate-stopped"   # the commit (or problem) already reported, so it is reported once
@@ -126,23 +232,76 @@ summary() {
   say "Optional parts:  ${WANTED:-none} (from .env)"
 }
 
+# ---------- old versions of the app image (see "update", "rollback" and "cleanup") ----------
+# Each build is also named after its commit (joyshare:56dce01), so the versions that ran before can be found
+# again. The running version and the 2 before it are kept; older versions, nameless leftovers and build cache
+# unused for JOYSHARE_BUILD_CACHE_DAYS are removed after every update. Only joyshare's own images are touched.
+ENGINE="${COMPOSE%% *}"
+KEEP_BEFORE="${JOYSHARE_KEEP_VERSIONS:-2}"      # versions kept besides the running one
+CACHE_DAYS="${JOYSHARE_BUILD_CACHE_DAYS:-7}"    # build cache used within this many days stays, so rebuilds are quick
+
+image_id() { $ENGINE image inspect -f '{{.Id}}' "$1" 2>/dev/null || true; }
+
+# The kept versions, newest first: "ID NAME" per line (one image can carry several names).
+versions() {
+  $ENGINE images joyshare --no-trunc --format '{{.ID}} {{.Tag}}' 2>/dev/null \
+    | awk '$2 != "dev" && $2 != "candidate" && $2 != "<none>"' || true
+}
+
+# The version that runs (or starts next): the name that points at the same image as joyshare:dev.
+running_version() {
+  local id; id="$(image_id joyshare:dev)"
+  [[ -n "$id" ]] && versions | awk -v id="$id" '$1 == id { print $2; exit }'
+  return 0
+}
+
+# Gives the image just built its commit's name. "-changed" marks a build made from files edited by hand.
+name_build() {
+  local tag; tag="$(git rev-parse --short=7 HEAD)"
+  [[ -z "$(git status --porcelain --untracked-files=no)" ]] || tag="$tag-changed"
+  $ENGINE tag joyshare:dev "joyshare:$tag"
+}
+
+# Keeps the running version plus KEEP_BEFORE others (the newest), and removes the rest. Never fails an update.
+trim_images() {
+  local current kept id tag
+  current="$(image_id joyshare:dev)"
+  kept=" $current "
+  while read -r id tag; do
+    [[ -z "$id" ]] && continue
+    if [[ "$kept" == *" $id "* ]]; then continue; fi
+    if (( $(wc -w <<<"$kept") < KEEP_BEFORE + 1 )); then kept+="$id "; continue; fi
+    $ENGINE image rm "joyshare:$tag" >/dev/null 2>&1 || true   # still used by a stopped container: next time
+  done < <(versions)
+  # Nameless leftovers of joyshare builds (a test image built again, a replaced build), found by their label.
+  $ENGINE image prune -f --filter label=org.joyshare.image >/dev/null 2>&1 || true
+  # Builds made before that label existed still carry the one Docker Compose gives every image it builds.
+  $ENGINE image prune -f --filter label=com.docker.compose.project=joyshare >/dev/null 2>&1 || true
+  # Build cache nothing used for CACHE_DAYS. (A size limit, --max-used-space or --keep-storage, removes nothing
+  # on Docker 29 when the cache is recent, so age is the rule that works everywhere.)
+  $ENGINE builder prune -f --all --filter "until=$(( CACHE_DAYS * 24 ))h" >/dev/null 2>&1 || true
+}
+
 command="${1:-}"
 [[ "${*: -1}" == "--yes" ]] && ASSUME_YES=1
 
 case "$command" in
   start)
     not_retired
+    rm -f "$STOPPED"
     $COMPOSE up -d --remove-orphans
     summary; stray_tunnel
     ;;
 
   stop)
     everything stop
+    date "+%Y-%m-%d %H:%M" > "$STOPPED"   # so the update helper doesn't start Docker again behind your back
     say "Stopped. Your data is kept. Start again with: ./joyshare start"
     ;;
 
   restart)
     not_retired
+    rm -f "$STOPPED"
     everything stop
     $COMPOSE up -d --remove-orphans
     summary; stray_tunnel
@@ -150,7 +309,10 @@ case "$command" in
 
   update)
     not_retired
+    rm -f "$STOPPED"
     $COMPOSE up -d --build --remove-orphans
+    name_build || true
+    trim_images
     summary; stray_tunnel
     ;;
 
@@ -159,6 +321,7 @@ case "$command" in
     everything ps
     say ""
     summary
+    say "Version:         $(running_version || true)"
     $COMPOSE exec -T web python -c "
 import json, urllib.request
 try:
@@ -180,12 +343,68 @@ except Exception as exc:
     $COMPOSE run --rm --no-deps -T web python -m pytest -q tests
     ;;
 
+  rollback)
+    current="$(running_version)"
+    if [[ -z "${2:-}" || "${2:-}" == "--yes" ]]; then
+      list="$(versions)"
+      [[ -n "$list" ]] || die "No versions are kept on this computer yet. They are kept from the next ./joyshare update on."
+      say "Versions kept on this computer (newest first):"
+      while read -r id tag; do
+        about="$(git log -1 --format='%cd  %s' --date=format:'%Y-%m-%d %H:%M' "${tag%-changed}" 2>/dev/null || true)"
+        say "  $tag${about:+  $about}$([[ "$tag" == "$current" ]] && echo "   <- running")"
+      done <<<"$list"
+      say ""
+      say "Go back to one with: ./joyshare rollback VERSION"
+      exit 0
+    fi
+    target="${2#joyshare:}"
+    [[ -n "$(image_id "joyshare:$target")" ]] || die "Version $target isn't kept on this computer. See the list with: ./joyshare rollback"
+    [[ "$target" == "$current" ]] && { say "$target is already the running version."; exit 0; }
+    not_retired
+    if $COMPOSE exec -T web python -m app.cli busy >/dev/null 2>&1; then
+      confirm "A video is being made right now and going back restarts joyshare, which cuts it off."
+    fi
+    $ENGINE tag "joyshare:$target" joyshare:dev
+    rm -f "$STOPPED"
+    $COMPOSE up -d --remove-orphans
+    say ""
+    say "Running $target now. The code in this folder is still $(git rev-parse --short=7 HEAD): nothing in it changed."
+    say "The next update (./joyshare update, or new code on GitHub's main with automatic updates on) builds the newest code again."
+    say "If that version is the broken one, turn automatic updates off first: ./joyshare autoupdate off"
+    summary
+    ;;
+
+  cleanup)
+    say "Disk space used by containers on this computer now:"
+    $ENGINE system df 2>/dev/null || die "Docker isn't running, so there is nothing to clean up now."
+    say ""
+    say "This removes:"
+    say "  - joyshare versions other than the running one and the $KEEP_BEFORE before it"
+    say "  - nameless leftovers of joyshare builds"
+    say "  - build cache not used in the last $CACHE_DAYS days (for everything built on this computer)"
+    say "  - volumes no container uses that were made without a name (never named ones like joyshare_data)"
+    confirm "Nothing joyshare is running or its data is touched."
+    trim_images
+    # Only volumes Docker marked as nameless (made by a container for VOLUME /data); a named volume is never removed.
+    $ENGINE volume prune -f --filter label=com.docker.volume.anonymous >/dev/null 2>&1 || true
+    say ""
+    if engine_up; then
+      say "Done. Disk space used now:"
+      sleep 2   # Docker updates its totals a moment after removing things
+      $ENGINE system df 2>/dev/null || say "(Docker couldn't report it right now. See it later with: $ENGINE system df)"
+    else
+      say "Docker stopped while cleaning up. If the disk is full, free some space first: joyshare needs Docker running."
+      say "With automatic updates on, the update helper starts Docker again by itself within a few minutes."
+    fi
+    ;;
+
   self-update)
     not_retired
     # One run at a time. A lock left by a crash is cleared after two hours.
     [[ -d "$AUTO_LOCK" && -n "$(find "$AUTO_LOCK" -maxdepth 0 -mmin +120 2>/dev/null)" ]] && rmdir "$AUTO_LOCK"
     mkdir "$AUTO_LOCK" 2>/dev/null || exit 0
     trap 'rmdir "$AUTO_LOCK" 2>/dev/null || true' EXIT
+    docker_watch || exit 0   # Docker is down: start it again (see above); nothing else can happen this minute
 
     # Check in with the app every run: it learns the helper is alive and which version runs,
     # and says whether the admin asked for an update from the admin panel.
@@ -238,6 +457,10 @@ except Exception as exc:
     git worktree add --quiet --detach "$trial/code" "$there"
     note "Testing $short…"
     if ! { $engine build -q -t joyshare:candidate "$trial/code" >/dev/null && $engine run --rm joyshare:candidate python -m pytest -q tests; }; then
+      if ! engine_up; then   # Docker stopped while testing: that says nothing about the code, try again later
+        note "Docker stopped while testing $short. Trying again once it runs."
+        exit 0
+      fi
       printf '%s\n' "$there" > "$AUTO_MARK"
       note "The tests failed. Staying on $(git rev-parse --short HEAD)."
       report failed "$short" "the tests failed on $short ($subject). Details in $AUTO_LOG on $(hostname -s)."
@@ -423,6 +646,7 @@ PLIST
     $COMPOSE stop web worker >/dev/null 2>&1 || true
     in_data "$folder" /in sh -c "find /data -mindepth 1 -delete && tar xzf '/in/$name' -C /data && mkdir -p /data/media && chown -R app:app /data" \
       || die "The restore failed."
+    rm -f "$STOPPED"
     $COMPOSE up -d --remove-orphans >/dev/null
     say "Restored from $name. joyshare is starting."
     summary
@@ -436,6 +660,7 @@ PLIST
     $COMPOSE stop web worker >/dev/null 2>&1 || true
     in_data "$folder" /in sh -c "gunzip -c '/in/$name' > /data/joyshare.db.new && rm -f /data/joyshare.db-wal /data/joyshare.db-shm && mv /data/joyshare.db.new /data/joyshare.db && chown app:app /data/joyshare.db" \
       || die "The restore failed."
+    rm -f "$STOPPED"
     $COMPOSE up -d >/dev/null
     say "Database restored from $name. joyshare is starting."
     ;;

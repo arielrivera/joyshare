@@ -240,6 +240,16 @@ ES = {
     "{version} is live now.": "{version} ya está en marcha.",
     "The update helper isn't running on the server. Turn it on there with: ./joyshare autoupdate on-request": "El ayudante de actualizaciones no está funcionando en el servidor. Actívalo allí con: ./joyshare autoupdate on-request",
     "joyshare stayed on the running version: {reason}": "joyshare se quedó con la versión que ya funcionaba: {reason}",
+    "joyshare is down": "joyshare no está funcionando",
+    "Docker stopped on {host} and didn't start again after {tries} tries, so joyshare is down. "
+    "Start Docker on that computer: on a Mac open Docker Desktop, on Linux run: sudo systemctl start docker":
+        "Docker se detuvo en {host} y no volvió a arrancar después de {tries} intentos, así que joyshare no funciona. "
+        "Arranca Docker en esa computadora: en una Mac abre Docker Desktop; en Linux ejecuta: sudo systemctl start docker",
+    "joyshare is back": "joyshare volvió",
+    "Docker stopped on {host} and joyshare was down for about {minutes} minutes. "
+    "Docker was started again and joyshare is running.":
+        "Docker se detuvo en {host} y joyshare no funcionó durante unos {minutes} minutos. "
+        "Docker se volvió a arrancar y joyshare ya funciona.",
     "That file belongs to another video.": "Ese archivo pertenece a otro video.",
     "The file to cut from is gone. Make the video again first.": "El archivo para recortar ya no está. Vuelve a crear el video primero.",
     "Not found.": "No encontrado.",

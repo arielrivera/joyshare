@@ -11,3 +11,6 @@ logs
 *_notes.txt
 .retired
 .autoupdate*
+.stopped-by-hand
+.docker-down
+.alert-config*

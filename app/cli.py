@@ -13,11 +13,28 @@ update-check VERSION SUBJECT MODE EVERY
                The update helper checking in (see app/codeupdate.py). Exits 0 when the admin asked for an update.
 update-status STATUS [VERSION] [DETAIL]
                The update helper reporting a step: found, waiting, started, finished, failed, blocked, current.
+alert-config HOST
+               Prints the ntfy address, token and a ready "joyshare is down" alert, one per line, for the update
+               helper to keep. While Docker is stopped the app (and its database) can't be reached, so the helper
+               sends that alert by itself. Exits 3 and prints nothing when alerts, or this one, are off.
+docker-back HOST MINUTES
+               Tells the admin Docker is running again after the helper started it.
 """
+import json
 import sys
 
 from . import auth, codeupdate, config, db, notify
 from .i18n import T
+
+
+DOCKER_TRIES = 3   # how many times ./joyshare self-update starts Docker before asking the admin
+
+
+def docker_down_alert(host: str) -> tuple:
+    return ("joyshare is down",
+            T("Docker stopped on {host} and didn't start again after {tries} tries, so joyshare is down. "
+              "Start Docker on that computer: on a Mac open Docker Desktop, on Linux run: sudo systemctl start docker",
+              host=host, tries=DOCKER_TRIES))
 
 
 def busy(conn) -> int:
@@ -26,8 +43,11 @@ def busy(conn) -> int:
 
 def main(argv: list[str]) -> int:
     command, rest = (argv[1] if len(argv) > 1 else ""), argv[2:]
-    wrong = (command not in ("setup-code", "busy", "update-failed", "update-check", "update-status")
+    wrong = (command not in ("setup-code", "busy", "update-failed", "update-check", "update-status",
+                             "alert-config", "docker-back")
              or (command == "update-failed" and not rest)
+             or (command == "alert-config" and len(rest) != 1)
+             or (command == "docker-back" and not (len(rest) == 2 and rest[1].isdigit()))
              or (command == "update-check" and len(rest) != 4)
              or (command == "update-status" and not (1 <= len(rest) <= 3 and rest[0] in codeupdate.STATUSES)))
     if wrong:
@@ -47,6 +67,19 @@ def main(argv: list[str]) -> int:
             return 0 if asked else 1
         if command == "update-status":
             codeupdate.report(conn, rest[0], *rest[1:])
+            return 0
+        if command == "alert-config":
+            ready = notify.prepare(conn, "docker_down", *docker_down_alert(rest[0][:60]))
+            if not ready:
+                return 3
+            url, payload, token = ready
+            print(url, token or "", json.dumps(payload, ensure_ascii=False), sep="\n")
+            return 0
+        if command == "docker-back":
+            host, minutes = rest[0][:60], int(rest[1])
+            notify.send(conn, "docker_down", "joyshare is back",
+                        T("Docker stopped on {host} and joyshare was down for about {minutes} minutes. "
+                          "Docker was started again and joyshare is running.", host=host, minutes=max(1, minutes)))
             return 0
         if command == "update-failed":
             sent = notify.send(conn, "update_failed", "Update not put live",

@@ -72,7 +72,7 @@ Each follows the log live; press Ctrl+C to leave. The last lines before a crash 
 
 ## 2. After a restart or a power cut
 
-joyshare's containers come back by themselves once Docker is running. Whether Docker comes back depends on the computer:
+joyshare's containers come back by themselves once Docker is running. While the update helper is on, it also starts Docker again if Docker stops while the computer is running (see "Keeping Docker running" in [SETUP.md](SETUP.md)). Whether Docker comes back after a restart depends on the computer:
 
 - **Mac:** Docker Desktop starts only after someone signs in to the Mac. After a power cut or an update restart, joyshare stays down until you sign in. Automatic sign-in fixes that, but macOS doesn't allow it while FileVault is on: choose FileVault off with automatic sign-in, or FileVault on and sign in yourself after a restart. Also in **System Settings → Energy**: turn on **Start up automatically after a power failure** and **Prevent automatic sleeping when the display is off**. In Docker Desktop's settings, keep **Start Docker Desktop when you sign in** on.
 - **Linux (including a Raspberry Pi or a cloud server):** Docker starts with the system. Check once with `systemctl is-enabled docker`; it should say `enabled`. If not: `sudo systemctl enable --now docker`.
@@ -84,6 +84,8 @@ After any restart, `./joyshare status` should show the website answering and the
 | Alert | What to do |
 |---|---|
 | **Uptime Kuma: site down** | [The site is down](#1-the-site-is-down). If it's back up within a few minutes on its own, it was most likely a restart or an update |
+| **joyshare is back** | Docker had stopped and the update helper started it again. Nothing to do. If it happens often, look at Docker's own logs (Docker Desktop → Troubleshoot) and `logs/autoupdate.log` |
+| **joyshare is down** | Docker stopped and didn't start after 3 tries. On the server: on a Mac open Docker Desktop (restart the Mac if it won't open); on Linux `sudo systemctl start docker`. joyshare starts by itself once Docker runs |
 | **A second copy is running** | joyshare runs on two computers at the same address, usually after a move. People seem signed out at random and videos go missing. On the computer that shouldn't run it: `./joyshare retire`. More in [MOVING-MAC.md](MOVING-MAC.md) |
 | **Disk is filling up** (90%) | Free space on the server. joyshare's own videos are deleted on schedule; look for other large files. The limits are in Admin → Limits |
 | **Disk almost full: new videos paused** (95%) | Same as above. New videos start again by themselves once there's room |
@@ -172,17 +174,19 @@ tail -n 50 logs/autoupdate.log
 ./joyshare logs web
 ```
 
-To get back to the version that ran before, turn automatic updates off, go back one version, and rebuild:
+To get back to the version that ran before, turn automatic updates off, then switch to one of the versions kept on this computer (no rebuild, about a minute):
 
 ```bash
 ./joyshare autoupdate off
 ```
 
 ```bash
-git reset --hard HEAD~1 && ./joyshare update
+./joyshare rollback
 ```
 
-Once the problem is fixed on GitHub, `git pull` and `./joyshare autoupdate on` again.
+That lists the kept versions; then `./joyshare rollback VERSION` with the one you want. Once the problem is fixed on GitHub, `./joyshare autoupdate on` again: it brings the code up to date and builds it.
+
+If no versions are listed (a computer that hasn't updated since this was added), go back in the code and rebuild instead: `git reset --hard HEAD~1 && ./joyshare update`.
 
 **The admin panel says the update helper isn't connected**
 It isn't running on the server. `./joyshare autoupdate status` shows why. On a Mac it can't run while the joyshare folder is in Documents, Desktop, Downloads or iCloud Drive (the message explains how to move it).

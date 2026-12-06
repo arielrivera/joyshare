@@ -29,6 +29,7 @@ EVENTS = {
     "second_copy": ("urgent", "busts_in_silhouette"),
     "update_failed": ("high", "construction"),
     "code_update": ("default", "rocket"),
+    "docker_down": ("urgent", "whale"),
     "test": ("default", "wave"),
 }
 PRIORITY = {"low": 2, "default": 3, "high": 4, "urgent": 5}
@@ -53,24 +54,32 @@ def admin_lang(conn) -> str:
     return lang if lang in i18n.LANGS else "en"
 
 
+def prepare(conn, event: str, title, message, click: str | None = None) -> tuple[str, dict, str | None] | None:
+    """The ntfy address, message and token for one alert, or None when alerts (or this one) are off."""
+    cfg = settings.get_all(conn)
+    if not cfg["ntfy_topic"] or not cfg["alerts"].get(event, True):
+        return None
+    priority, tag = EVENTS[event]
+    lang = admin_lang(conn)
+    payload = {
+        "topic": cfg["ntfy_topic"],
+        "title": i18n.render(title, lang),
+        "message": i18n.render(message, lang),
+        "priority": PRIORITY[priority],
+        "tags": [tag],
+    }
+    if click:
+        payload["click"] = click
+    return cfg["ntfy_url"].rstrip("/"), payload, cfg["ntfy_token"] or None
+
+
 def send(conn, event: str, title, message, click: str | None = None) -> bool:
     """Send one alert. Returns True if it went out, False if alerts are off or it failed."""
     try:
-        cfg = settings.get_all(conn)
-        if not cfg["ntfy_topic"] or not cfg["alerts"].get(event, True):
+        ready = prepare(conn, event, title, message, click)
+        if not ready:
             return False
-        priority, tag = EVENTS[event]
-        lang = admin_lang(conn)
-        payload = {
-            "topic": cfg["ntfy_topic"],
-            "title": i18n.render(title, lang),
-            "message": i18n.render(message, lang),
-            "priority": PRIORITY[priority],
-            "tags": [tag],
-        }
-        if click:
-            payload["click"] = click
-        _post(cfg["ntfy_url"].rstrip("/"), payload, cfg["ntfy_token"] or None)
+        _post(*ready)
         return True
     except Exception as exc:  # never let an alert break real work
         log.warning("Alert %s was not sent: %s", event, exc)

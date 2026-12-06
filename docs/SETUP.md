@@ -273,6 +273,8 @@ It registers a new device for the admin, works once and lasts 30 minutes. Only s
 | Stop it (data is kept) | `./joyshare stop` |
 | Stop and start again | `./joyshare restart` |
 | Update after getting new code | `git pull` then `./joyshare update` |
+| Go back to an earlier version without rebuilding | `./joyshare rollback` lists them, `./joyshare rollback VERSION` switches |
+| Free disk space taken by old versions and build cache | `./joyshare cleanup` |
 | Update by itself when GitHub's main changes | `./joyshare autoupdate on` (see [Updating by itself](#updating-by-itself)) |
 | See what is running and whether it's healthy | `./joyshare status` |
 | See what it's doing | `./joyshare logs` |
@@ -284,6 +286,8 @@ Everything joyshare runs is defined in one file, `docker-compose.yml`: the app (
 
 - **`tunnel`**, the Cloudflare Tunnel, when `CLOUDFLARE_TUNNEL_TOKEN` is set.
 - **`caddy`**, a web server with automatic https for a server without Cloudflare, when `JOYSHARE_DOMAIN` is set. See [MOVING-LINUX.md](MOVING-LINUX.md).
+
+**Old versions.** Every update also names the new image after its commit (for example `joyshare:56dce01`). The running version and the 2 before it are kept for `rollback`; older ones, nameless leftovers and build cache unused for 7 days are removed after each update, so disk space doesn't keep growing. Only joyshare's own images are touched. To keep a different number, set `JOYSHARE_KEEP_VERSIONS` (versions besides the running one) or `JOYSHARE_BUILD_CACHE_DAYS` (for example `3`) in your shell or the update helper's environment.
 
 Plain `docker compose` commands still work for the app itself, but they don't know about the optional containers unless you add `--profile tunnel` or `--profile caddy`. The script is the simpler way.
 
@@ -331,6 +335,23 @@ Good to know:
   Through a shortcut the job is always set up with the real folder.
 - It uses the `PATH` you had when you turned it on, so turn it on from a terminal where `docker` and `git` work. If you clone over SSH and your key needs a passphrase, the background job can't unlock it: use the https address for the clone.
 - A retired computer refuses to run it, like every other command that starts joyshare.
+
+### Keeping Docker running
+
+The same helper also watches Docker, every minute, in both automatic and on-request mode. When Docker stops (it crashed, or Docker Desktop quit):
+
+1. It waits 2 minutes, because Docker Desktop restarting for its own update takes about that long.
+2. It starts Docker again (on a Mac it opens Docker Desktop), up to 3 times, 5 minutes apart. joyshare's containers come back by themselves once Docker runs.
+3. When joyshare is back you get a **joyshare is back** alert saying how long it was down. If Docker still didn't start, you get **joyshare is down** once, and it keeps trying every 30 minutes.
+
+While Docker is down the app can't send alerts, because its settings are in the database inside Docker. So while it runs, the helper keeps a private copy of the ntfy address, token and that one alert in `.alert-config` (readable only by you, never committed or put in the image). Both alerts can be switched off together in **Admin panel → Alerts**.
+
+Good to know:
+
+- **To keep Docker off on purpose, run `./joyshare stop` first.** The helper then leaves Docker alone until `./joyshare start`. Quitting Docker Desktop without it looks like a crash, so it gets started again.
+- **On Linux** systemd already restarts Docker after a crash. Starting it after someone stopped it needs root, so there the helper only manages it if `sudo` works without a password. Otherwise you get the **joyshare is down** alert after the 3 tries.
+- It can't help when the whole computer is off, asleep or offline: that's what [Uptime Kuma](UPTIME-KUMA.md) is for.
+- With `./joyshare autoupdate off` the helper doesn't run, so Docker isn't watched either. To only watch Docker and update when you ask, use `./joyshare autoupdate on-request`.
 
 ## Settings
 

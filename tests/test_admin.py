@@ -199,6 +199,30 @@ def test_cli_busy_and_update_failed_alert(conn, sent, capsys):
     assert sent[-1]["message"] == "joyshare stayed on the running version: tests failed on abc123"
 
 
+def test_cli_docker_down_alerts(conn, sent, capsys):
+    """While Docker is stopped the helper sends the prepared alert itself; once it runs again the app says so."""
+    import json
+    from app import cli
+    assert cli.main(["cli", "alert-config", "mini"]) == 3 and capsys.readouterr().out == ""   # alerts are off
+    settings.put(conn, "ntfy_topic", "my-topic")
+    settings.put(conn, "ntfy_token", "tk_secret")
+    assert cli.main(["cli", "alert-config", "mini"]) == 0
+    url, token, body = capsys.readouterr().out.rstrip("\n").split("\n")
+    payload = json.loads(body)
+    assert url == "https://ntfy.sh" and token == "tk_secret" and payload["topic"] == "my-topic"
+    assert payload["priority"] == 5 and payload["tags"] == ["whale"] and "mini" in payload["message"]
+
+    conn.execute("UPDATE users SET prefs=? WHERE id=1", (json.dumps({"lang": "es"}),))
+    assert cli.main(["cli", "docker-back", "mini", "7"]) == 0
+    assert sent[-1]["title"] == "joyshare volvió" and "7 minutos" in sent[-1]["message"]
+    assert cli.main(["cli", "docker-back", "mini", "soon"]) == 2
+
+    settings.put(conn, "alerts", {**settings.get(conn, "alerts"), "docker_down": False})
+    assert cli.main(["cli", "alert-config", "mini"]) == 3
+    count = len(sent)
+    assert cli.main(["cli", "docker-back", "mini", "3"]) == 0 and len(sent) == count
+
+
 def test_update_from_the_admin_panel_is_only_a_note(client, member, conn, sent, capsys, monkeypatch):
     """The admin can only ask; the update helper on the server checks in, picks the request up and reports each step."""
     from app import cli, codeupdate

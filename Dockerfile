@@ -1,5 +1,8 @@
 FROM python:3.12-slim
 
+# Marks joyshare's images, so "./joyshare update" and "cleanup" remove only their own leftovers.
+LABEL org.joyshare.image="1"
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     JOYSHARE_DATA=/data
