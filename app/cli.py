@@ -15,10 +15,10 @@ update-status STATUS [VERSION] [DETAIL]
                The update helper reporting a step: found, waiting, started, finished, failed, blocked, current.
 alert-config HOST
                Prints the ntfy address, token and a ready "joyshare is down" alert, one per line, for the update
-               helper to keep. While Docker is stopped the app (and its database) can't be reached, so the helper
+               helper to keep. While joyshare is down the app (and its database) can't be reached, so the helper
                sends that alert by itself. Exits 3 and prints nothing when alerts, or this one, are off.
 docker-back HOST MINUTES
-               Tells the admin Docker is running again after the helper started it.
+               Tells the admin joyshare is running again after the helper started it (or Docker).
 """
 import json
 import sys
@@ -27,13 +27,14 @@ from . import auth, codeupdate, config, db, notify
 from .i18n import T
 
 
-DOCKER_TRIES = 3   # how many times ./joyshare self-update starts Docker before asking the admin
+DOCKER_TRIES = 2   # how many times ./joyshare self-update tries to repair it before asking the admin
 
 
 def docker_down_alert(host: str) -> tuple:
     return ("joyshare is down",
-            T("Docker stopped on {host} and didn't start again after {tries} tries, so joyshare is down. "
-              "Start Docker on that computer: on a Mac open Docker Desktop, on Linux run: sudo systemctl start docker",
+            T("joyshare stopped on {host} and didn't start again after {tries} tries. On that computer, check that "
+              "the disk isn't full, then restart Docker: on a Mac quit and open Docker Desktop, on Linux run: "
+              "sudo systemctl restart docker",
               host=host, tries=DOCKER_TRIES))
 
 
@@ -78,8 +79,8 @@ def main(argv: list[str]) -> int:
         if command == "docker-back":
             host, minutes = rest[0][:60], int(rest[1])
             notify.send(conn, "docker_down", "joyshare is back",
-                        T("Docker stopped on {host} and joyshare was down for about {minutes} minutes. "
-                          "Docker was started again and joyshare is running.", host=host, minutes=max(1, minutes)))
+                        T("joyshare was down on {host} for about {minutes} minutes. "
+                          "It was started again by itself and is running.", host=host, minutes=max(1, minutes)))
             return 0
         if command == "update-failed":
             sent = notify.send(conn, "update_failed", "Update not put live",

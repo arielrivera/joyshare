@@ -241,15 +241,17 @@ ES = {
     "The update helper isn't running on the server. Turn it on there with: ./joyshare autoupdate on-request": "El ayudante de actualizaciones no está funcionando en el servidor. Actívalo allí con: ./joyshare autoupdate on-request",
     "joyshare stayed on the running version: {reason}": "joyshare se quedó con la versión que ya funcionaba: {reason}",
     "joyshare is down": "joyshare no está funcionando",
-    "Docker stopped on {host} and didn't start again after {tries} tries, so joyshare is down. "
-    "Start Docker on that computer: on a Mac open Docker Desktop, on Linux run: sudo systemctl start docker":
-        "Docker se detuvo en {host} y no volvió a arrancar después de {tries} intentos, así que joyshare no funciona. "
-        "Arranca Docker en esa computadora: en una Mac abre Docker Desktop; en Linux ejecuta: sudo systemctl start docker",
+    "joyshare stopped on {host} and didn't start again after {tries} tries. On that computer, check that "
+    "the disk isn't full, then restart Docker: on a Mac quit and open Docker Desktop, on Linux run: "
+    "sudo systemctl restart docker":
+        "joyshare se detuvo en {host} y no volvió a arrancar después de {tries} intentos. En esa computadora, revisa "
+        "que el disco no esté lleno y reinicia Docker: en una Mac cierra y abre Docker Desktop; en Linux ejecuta: "
+        "sudo systemctl restart docker",
     "joyshare is back": "joyshare volvió",
-    "Docker stopped on {host} and joyshare was down for about {minutes} minutes. "
-    "Docker was started again and joyshare is running.":
-        "Docker se detuvo en {host} y joyshare no funcionó durante unos {minutes} minutos. "
-        "Docker se volvió a arrancar y joyshare ya funciona.",
+    "joyshare was down on {host} for about {minutes} minutes. "
+    "It was started again by itself and is running.":
+        "joyshare no funcionó en {host} durante unos {minutes} minutos. "
+        "Se volvió a arrancar solo y ya funciona.",
     "That file belongs to another video.": "Ese archivo pertenece a otro video.",
     "The file to cut from is gone. Make the video again first.": "El archivo para recortar ya no está. Vuelve a crear el video primero.",
     "Not found.": "No encontrado.",

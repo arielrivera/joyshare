@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 
@@ -216,6 +217,10 @@ def test_cli_docker_down_alerts(conn, sent, capsys):
     assert cli.main(["cli", "docker-back", "mini", "7"]) == 0
     assert sent[-1]["title"] == "joyshare volvió" and "7 minutos" in sent[-1]["message"]
     assert cli.main(["cli", "docker-back", "mini", "soon"]) == 2
+    # The alert says how many times the helper tried: both files must agree.
+    script = Path(__file__).parent.parent / "joyshare"
+    if script.exists():
+        assert f"\nDOCKER_TRIES={cli.DOCKER_TRIES} " in script.read_text()
 
     settings.put(conn, "alerts", {**settings.get(conn, "alerts"), "docker_down": False})
     assert cli.main(["cli", "alert-config", "mini"]) == 3

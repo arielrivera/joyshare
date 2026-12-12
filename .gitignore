@@ -17,6 +17,7 @@ logs/
 .autoupdate-fetched
 .stopped-by-hand
 .docker-down
+.backup-running
 .alert-config*
 
 # Uptime Kuma on the droplet (monitor/kuma): its backups and log stay there

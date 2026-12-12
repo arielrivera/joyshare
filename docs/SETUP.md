@@ -336,22 +336,29 @@ Good to know:
 - It uses the `PATH` you had when you turned it on, so turn it on from a terminal where `docker` and `git` work. If you clone over SSH and your key needs a passphrase, the background job can't unlock it: use the https address for the clone.
 - A retired computer refuses to run it, like every other command that starts joyshare.
 
-### Keeping Docker running
+### Keeping joyshare running
 
-The same helper also watches Docker, every minute, in both automatic and on-request mode. When Docker stops (it crashed, or Docker Desktop quit):
+Docker normally starts joyshare's containers whenever it starts. That isn't always enough, so the same helper checks every minute, in both automatic and on-request mode, and repairs what it finds:
 
-1. It waits 2 minutes, because Docker Desktop restarting for its own update takes about that long.
-2. It starts Docker again (on a Mac it opens Docker Desktop), up to 3 times, 5 minutes apart. joyshare's containers come back by themselves once Docker runs.
-3. When joyshare is back you get a **joyshare is back** alert saying how long it was down. If Docker still didn't start, you get **joyshare is down** once, and it keeps trying every 30 minutes.
+| What it finds | What it does |
+|---|---|
+| **Docker runs, but a joyshare container doesn't** (for example after a Docker Desktop update) | Starts the missing containers at the next check, so within about 2 minutes |
+| **Docker stopped** (it crashed, or Docker Desktop quit) | Starts Docker after 2 minutes, then the containers if they don't come by themselves |
+| **Docker Desktop is open but doesn't answer** (for example after the Mac's disk was full) | Restarts it after 10 minutes. It waits that long because a slow start or an update looks the same |
+| **Docker answers but can't write to its disk** (for example when Docker's disk is on an external drive that disconnected for a moment) | Restarts Docker after 2 minutes |
 
-While Docker is down the app can't send alerts, because its settings are in the database inside Docker. So while it runs, the helper keeps a private copy of the ntfy address, token and that one alert in `.alert-config` (readable only by you, never committed or put in the image). Both alerts can be switched off together in **Admin panel → Alerts**.
+It tries twice, 10 minutes apart. When joyshare is back you get a **joyshare is back** alert saying how long it was down. If it didn't work, you get **joyshare is down** once, and it keeps trying every 30 minutes. Restarting Docker also restarts any other containers on that computer.
+
+While joyshare is down it can't send alerts, because its settings are in the database inside Docker. So while it runs, the helper keeps a private copy of the ntfy address, token and that one alert in `.alert-config` (readable only by you, never committed or put in the image). Both alerts can be switched off together in **Admin panel → Alerts**.
 
 Good to know:
 
-- **To keep Docker off on purpose, run `./joyshare stop` first.** The helper then leaves Docker alone until `./joyshare start`. Quitting Docker Desktop without it looks like a crash, so it gets started again.
-- **On Linux** systemd already restarts Docker after a crash. Starting it after someone stopped it needs root, so there the helper only manages it if `sudo` works without a password. Otherwise you get the **joyshare is down** alert after the 3 tries.
+- **To keep joyshare or Docker off on purpose, run `./joyshare stop`.** The helper then leaves both alone until `./joyshare start`. Quitting Docker Desktop, or stopping the containers in its window, looks like a crash, so they get started again.
+- `./joyshare backup` and `restore` stop the app for a moment; the helper waits for them. If a restore fails, joyshare stays stopped until you restore again or run `./joyshare start`.
+- **A full disk can't be repaired this way.** Docker can't run without free space on the Mac's own disk, even when Docker's disk is on another drive. The log says how much is free.
+- **On Linux** systemd already restarts Docker after a crash. Starting it after someone stopped it needs root, so there the helper only manages it if `sudo` works without a password. Otherwise you get the **joyshare is down** alert after the 2 tries. Starting missing containers works without root.
 - It can't help when the whole computer is off, asleep or offline: that's what [Uptime Kuma](UPTIME-KUMA.md) is for.
-- With `./joyshare autoupdate off` the helper doesn't run, so Docker isn't watched either. To only watch Docker and update when you ask, use `./joyshare autoupdate on-request`.
+- With `./joyshare autoupdate off` the helper doesn't run, so nothing is watched either. To only watch and update when you ask, use `./joyshare autoupdate on-request`.
 
 ## Settings
 

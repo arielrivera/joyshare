@@ -87,36 +87,95 @@ stray_tunnel() {
   done <<<"$others"
 }
 
-# ---------- keeping Docker running (part of "self-update", which runs every minute) ----------
-# When Docker stops (it crashed, or Docker Desktop quit), joyshare is down and can't send alerts itself: its
-# settings are in the database, inside Docker. So the helper starts Docker again by itself and tells the admin.
-# A copy of the ntfy settings is kept here while the app runs, to send "joyshare is down" if starting fails.
-STOPPED=".stopped-by-hand"   # written by "./joyshare stop": leave Docker alone until "start"
-DOCKER_DOWN=".docker-down"   # while Docker is down: "SINCE TRIES LAST ALERTED" (seconds, count, seconds, 0/1/2 = back)
+# ---------- keeping joyshare running (part of "self-update", which runs every minute) ----------
+# Docker normally starts joyshare's containers with it, but not always: a Docker Desktop update can leave them
+# stopped, Docker can fail while its window stays open, and it can keep answering after losing its disk. So the
+# helper looks for each of these, repairs it and tells the admin. The app can't send alerts while it is down (its
+# settings are in the database, inside Docker), so a copy of the ntfy settings is kept here for that.
+STOPPED=".stopped-by-hand"   # written by "stop" and while restoring: leave everything alone until "start"
+HOLD=".backup-running"       # while "backup" has the app stopped for a moment
+DOCKER_DOWN=".docker-down"   # while down: "SINCE TRIES LAST ALERTED PROBLEM" (seconds, count, seconds, 0/1/2 = back)
 ALERT_COPY=".alert-config"   # ntfy address, token and the ready alert, from "app.cli alert-config"; private
 DOCKER_GRACE=120             # Docker Desktop restarting for its own update takes about this long: wait it out
-DOCKER_TRIES=3               # starts tried before asking the admin (keep equal to DOCKER_TRIES in app/cli.py)
-DOCKER_RETRY=300             # seconds between starts
+DOCKER_SLOW=600              # Docker is open but doesn't answer: it can be starting slowly, so wait longer
+CONTAINER_GRACE=50           # containers stopped while Docker is fine: start them at the next check
+DOCKER_TRIES=2               # repairs tried before asking the admin (keep equal to DOCKER_TRIES in app/cli.py)
+DOCKER_RETRY=600             # seconds between tries (a slow start has taken over 6 minutes)
 
-# Whether Docker answers. Docker Desktop half-started can hang, so give up after 20 seconds.
-engine_up() {
-  $ENGINE info >/dev/null 2>&1 &
-  local pid=$! i
-  for i in $(seq 100); do
+# Runs a command, giving up after some seconds: a half-started Docker can hang forever.
+within() { # within SECONDS COMMAND...
+  local limit="$1" pid i; shift
+  "$@" &
+  pid=$!
+  for (( i = 0; i < limit * 5; i++ )); do
     kill -0 "$pid" 2>/dev/null || { wait "$pid"; return; }
     sleep 0.2
   done
-  kill "$pid" 2>/dev/null; return 1
+  kill "$pid" 2>/dev/null; return 124
 }
 
-start_engine() {
+engine_up() { within 20 $ENGINE info >/dev/null 2>&1; }
+
+# Whether Docker lost its disk: it still answers, but nothing can be written (the drive it is on disconnected for
+# a moment, for example). Only restarting Docker helps. Making and removing an empty volume shows it.
+disk_lost() {
+  local out
+  out="$(within 20 $ENGINE volume create joyshare_write_check 2>&1; within 20 $ENGINE volume rm joyshare_write_check 2>&1)" || true
+  grep -qiE "read-only file system|input/output error" <<<"$out"
+}
+
+# Whether a container that should run doesn't. One that keeps restarting counts as running: Docker is on it.
+containers_stopped() {
+  local want have name
+  want="$(within 30 $COMPOSE config --services 2>/dev/null)" || return 1
+  have="$(within 30 $COMPOSE ps --services --status running --status restarting --status paused 2>/dev/null)" || return 1
+  for name in $want; do grep -qx "$name" <<<"$have" || return 0; done
+  return 1
+}
+
+# Prints what is wrong: engine (Docker doesn't answer), disk, containers, or nothing.
+find_problem() {
+  if ! engine_up; then echo engine
+  elif disk_lost; then echo disk
+  elif containers_stopped; then echo containers; fi
+}
+
+desktop_open() { [[ "$(uname)" == "Darwin" && "$ENGINE" == docker ]] && pgrep -qf "Docker.app/Contents/MacOS/com.docker.backend"; }
+
+# Starts Docker, or restarts it when it is open but broken (opening an app that is already open does nothing).
+start_engine() { # start_engine TRY
+  local i
   if [[ "$(uname)" == "Darwin" ]]; then
-    if [[ "$ENGINE" == podman ]]; then podman machine start >/dev/null 2>&1; else open -g -a Docker; fi
+    if [[ "$ENGINE" == podman ]]; then podman machine start >/dev/null 2>&1; return; fi
+    if desktop_open; then
+      (( $1 == 1 )) && within 150 docker desktop restart --detach >/dev/null 2>&1 && return 0
+      # Docker Desktop can't restart itself: close it the hard way, then open it.
+      pkill -f "Docker.app/Contents/MacOS/com.docker.backend" || true
+      for i in $(seq 30); do desktop_open || break; sleep 1; done
+    fi
+    open -g -a Docker
   else
     # Docker is a system service on Linux: systemd restarts it after a crash by itself. Starting it after
     # someone stopped it needs root, which works here only if sudo is allowed without a password.
-    sudo -n systemctl start docker >/dev/null 2>&1
+    sudo -n systemctl restart docker >/dev/null 2>&1
   fi
+}
+
+# One try at repairing PROBLEM, written to the log.
+repair() { # repair PROBLEM TRY
+  local free out
+  if [[ "$1" == containers ]]; then
+    note "Docker runs but joyshare's containers don't. Starting them (try $2)…" >> "$AUTO_LOG"
+    # Only start what is missing: never rebuild or replace a container that runs.
+    out="$(within 300 $COMPOSE up -d --no-build --no-recreate 2>&1)" \
+      || note "They didn't start: $(tail -n 1 <<<"$out")" >> "$AUTO_LOG"
+    return 0
+  fi
+  free="$(df -m "$HOME" | awk 'NR == 2 { print $4 }')"
+  (( free < 1000 )) && note "Only $free MB is free on this computer's disk. Docker can't run when it is full." >> "$AUTO_LOG"
+  if [[ "$1" == disk ]]; then note "Docker can't write to its disk. Restarting Docker (try $2)…" >> "$AUTO_LOG"
+  else note "Starting Docker (try $2)…" >> "$AUTO_LOG"; fi
+  start_engine "$2" || true
 }
 
 # Sends the saved "joyshare is down" alert straight to ntfy (the app can't, it is down too).
@@ -132,21 +191,24 @@ alert_down() {
 }
 
 # Returns 1 while Docker is down, so self-update stops for this minute (nothing can be built or tested then).
+# With only the containers stopped it returns 0: an update may be exactly what makes them run again.
 docker_watch() {
-  local now since=0 tries=0 last=0 alerted=0 host
+  local now since=0 tries=0 last=0 alerted=0 before="" problem host result=1 grace="$DOCKER_GRACE"
   now="$(date +%s)"; host="$(hostname -s)"
   mkdir -p logs
-  if engine_up; then
+  problem="$(find_problem)"
+  [[ "$problem" == containers ]] && { result=0; grace="$CONTAINER_GRACE"; }
+  if [[ -z "$problem" ]]; then
     if [[ -f "$DOCKER_DOWN" ]]; then
-      read -r since tries last alerted < "$DOCKER_DOWN" || true
-      # Docker answers again. Tell the admin through the app once it runs (it starts in about a minute).
+      read -r since tries last alerted before < "$DOCKER_DOWN" || true
+      # Everything runs again. Tell the admin through the app once it answers.
       if (( tries == 0 && now - since < DOCKER_GRACE )); then
         rm -f "$DOCKER_DOWN"   # a short hiccup that fixed itself: not worth an alert
       elif $COMPOSE exec -T web python -m app.cli docker-back "$host" "$(( (now - since + 59) / 60 ))" >/dev/null 2>&1; then
-        note "Docker runs again and joyshare is back (down about $(( (now - since + 59) / 60 )) minutes)." >> "$AUTO_LOG"
+        note "joyshare is back (down about $(( (now - since + 59) / 60 )) min)." >> "$AUTO_LOG"
         rm -f "$DOCKER_DOWN"
       elif (( alerted != 2 )); then
-        printf '%s %s %s 2\n' "$since" "$tries" "$now" > "$DOCKER_DOWN"   # 2: Docker is back, waiting for the app
+        printf '%s %s %s 2 %s\n' "$since" "$tries" "$now" "$before" > "$DOCKER_DOWN"   # 2: back, waiting for the app
       elif (( now - last > 600 )); then
         rm -f "$DOCKER_DOWN"   # the app didn't come up within 10 minutes; the site check (Uptime Kuma) covers that
       fi
@@ -163,32 +225,46 @@ docker_watch() {
     return 0
   fi
 
-  [[ -f "$STOPPED" ]] && { rm -f "$DOCKER_DOWN"; return 1; }   # joyshare was stopped on purpose: Docker off is fine
-  if [[ ! -f "$DOCKER_DOWN" ]]; then
-    printf '%s 0 0 0\n' "$now" > "$DOCKER_DOWN"
-    note "Docker isn't answering. Starting it again if it stays that way for $(( DOCKER_GRACE / 60 )) minutes." >> "$AUTO_LOG"
-    return 1
+  [[ -f "$STOPPED" ]] && { rm -f "$DOCKER_DOWN"; return "$result"; }   # joyshare was stopped on purpose
+  # A backup is being made (a mark older than 2 hours was left by a crash).
+  if [[ "$problem" == containers && -f "$HOLD" ]]; then
+    if [[ -z "$(find "$HOLD" -mmin +120 2>/dev/null)" ]]; then return 0; fi
+    rm -f "$HOLD"
   fi
-  read -r since tries last alerted < "$DOCKER_DOWN" || true
-  (( now - since < DOCKER_GRACE )) && return 1
+  if [[ ! -f "$DOCKER_DOWN" ]]; then
+    printf '%s 0 0 0 %s\n' "$now" "$problem" > "$DOCKER_DOWN"
+    case "$problem" in
+      engine) note "Docker isn't answering. Starting it again if it stays that way." >> "$AUTO_LOG" ;;
+      disk) note "Docker can't write to its disk. Restarting it if it stays that way." >> "$AUTO_LOG" ;;
+    esac
+    return "$result"
+  fi
+  read -r since tries last alerted before < "$DOCKER_DOWN" || true
+  if [[ "$before" != "$problem" ]]; then   # for example Docker runs again but the containers don't: start counting anew
+    tries=0; last=0
+    (( alerted == 2 )) && alerted=0
+    printf '%s 0 0 %s %s\n' "$since" "$alerted" "$problem" > "$DOCKER_DOWN"
+  fi
+  # Open but not answering: Docker may still be starting or updating itself, so don't cut that off too soon.
+  if [[ "$problem" == engine ]] && desktop_open; then grace="$DOCKER_SLOW"; fi
+  (( now - since < grace )) && return "$result"
   if (( tries < DOCKER_TRIES )); then
-    (( now - last < DOCKER_RETRY )) && return 1
+    (( now - last < DOCKER_RETRY )) && return "$result"
     tries=$(( tries + 1 ))
-    note "Starting Docker (try $tries of $DOCKER_TRIES)…" >> "$AUTO_LOG"
-    start_engine || true
-    printf '%s %s %s %s\n' "$since" "$tries" "$now" "$alerted" > "$DOCKER_DOWN"
-    return 1
+    printf '%s %s %s %s %s\n' "$since" "$tries" "$now" "$alerted" "$problem" > "$DOCKER_DOWN"
+    repair "$problem" "$tries"
+    return "$result"
   fi
   # Every try failed (or this computer can't start Docker by itself): ask the admin, once.
   if (( alerted == 0 )) && (( now - last >= DOCKER_RETRY )); then
-    note "Docker didn't start after $DOCKER_TRIES tries. Sent the admin a \"joyshare is down\" alert." >> "$AUTO_LOG"
+    note "joyshare didn't come back after $DOCKER_TRIES tries. Sent the admin a \"joyshare is down\" alert." >> "$AUTO_LOG"
     alert_down
     alerted=1
   fi
-  # Keep trying now and then, quietly.
-  if (( now - last >= 30 * 60 )); then start_engine || true; last="$now"; fi
-  printf '%s %s %s %s\n' "$since" "$tries" "$last" "$alerted" > "$DOCKER_DOWN"
-  return 1
+  # Keep trying now and then.
+  if (( now - last >= 30 * 60 )); then tries=$(( tries + 1 )); last="$now"; repair "$problem" "$tries"; fi
+  printf '%s %s %s %s %s\n' "$since" "$tries" "$last" "$alerted" "$problem" > "$DOCKER_DOWN"
+  return "$result"
 }
 
 # ---------- updating by itself (see "autoupdate" and "self-update" below) ----------
@@ -294,8 +370,8 @@ case "$command" in
     ;;
 
   stop)
+    date "+%Y-%m-%d %H:%M" > "$STOPPED"   # first, so the update helper doesn't start anything behind your back
     everything stop
-    date "+%Y-%m-%d %H:%M" > "$STOPPED"   # so the update helper doesn't start Docker again behind your back
     say "Stopped. Your data is kept. Start again with: ./joyshare start"
     ;;
 
@@ -404,7 +480,7 @@ except Exception as exc:
     [[ -d "$AUTO_LOCK" && -n "$(find "$AUTO_LOCK" -maxdepth 0 -mmin +120 2>/dev/null)" ]] && rmdir "$AUTO_LOCK"
     mkdir "$AUTO_LOCK" 2>/dev/null || exit 0
     trap 'rmdir "$AUTO_LOCK" 2>/dev/null || true' EXIT
-    docker_watch || exit 0   # Docker is down: start it again (see above); nothing else can happen this minute
+    docker_watch || exit 0   # Docker is down: repair it (see above); nothing else can happen this minute
 
     # Check in with the app every run: it learns the helper is alive and which version runs,
     # and says whether the admin asked for an update from the admin panel.
@@ -628,6 +704,7 @@ PLIST
     skip=(--exclude=./cache --exclude=./ytdlp --exclude=./backups)
     [[ "${2:-}" == "--with-videos" ]] || skip+=(--exclude=./media)
     say "Stopping joyshare for a moment so the copy is consistent…"
+    touch "$HOLD"; trap 'rm -f "$HOLD"' EXIT   # the update helper leaves them stopped meanwhile
     $COMPOSE stop web worker >/dev/null
     in_data "$PWD/backups" /out tar czf "/out/$name" "${skip[@]}" -C /data . || { $COMPOSE start web worker >/dev/null; die "The backup failed."; }
     $COMPOSE start web worker >/dev/null
@@ -643,9 +720,10 @@ PLIST
     not_retired
     say "Getting the app ready (the first time takes a few minutes)…"
     $COMPOSE build -q web   # so this works on a brand-new computer
+    date "+%Y-%m-%d %H:%M" > "$STOPPED"   # the update helper must not start joyshare on half-restored data
     $COMPOSE stop web worker >/dev/null 2>&1 || true
     in_data "$folder" /in sh -c "find /data -mindepth 1 -delete && tar xzf '/in/$name' -C /data && mkdir -p /data/media && chown -R app:app /data" \
-      || die "The restore failed."
+      || die "The restore failed. joyshare stays stopped: try the restore again, or run ./joyshare start."
     rm -f "$STOPPED"
     $COMPOSE up -d --remove-orphans >/dev/null
     say "Restored from $name. joyshare is starting."
@@ -657,9 +735,10 @@ PLIST
     [[ -f "$file" && "$file" == *.db.gz ]] || die "Give a nightly snapshot, for example: ./joyshare restore-db joyshare-20261113-030000.db.gz"
     folder="$(cd "$(dirname "$file")" && pwd)"; name="$(basename "$file")"
     confirm "This replaces the joyshare database (people, settings, history) with $name. Videos are not touched."
+    date "+%Y-%m-%d %H:%M" > "$STOPPED"   # the update helper must not start joyshare on half-restored data
     $COMPOSE stop web worker >/dev/null 2>&1 || true
     in_data "$folder" /in sh -c "gunzip -c '/in/$name' > /data/joyshare.db.new && rm -f /data/joyshare.db-wal /data/joyshare.db-shm && mv /data/joyshare.db.new /data/joyshare.db && chown app:app /data/joyshare.db" \
-      || die "The restore failed."
+      || die "The restore failed. joyshare stays stopped: try the restore again, or run ./joyshare start."
     rm -f "$STOPPED"
     $COMPOSE up -d >/dev/null
     say "Database restored from $name. joyshare is starting."
