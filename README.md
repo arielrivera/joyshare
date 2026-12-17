@@ -86,7 +86,9 @@ The full walkthrough is in the [setup guide](docs/SETUP.md).
 - **[Uptime Kuma guide](docs/UPTIME-KUMA.md)**: a watcher on a small cloud server that alerts you when joyshare is down, with one script to set it up and keep it running
 - **[What's pending](docs/PENDING.md)**: a short summary of everything left
 - **[Roadmap](docs/ROADMAP.md)**: what is built, what is left, and how to continue
-- **Moving guides**: [to another Mac](docs/MOVING-MAC.md) and [to a Linux server](docs/MOVING-LINUX.md) (written for a cloud server; most steps apply to a Linux box or Raspberry Pi on your own network too), with or without Cloudflare, and what happens if the old computer is left running
+- **[Moving with one command](docs/MOVING.md)**: `./joyshare move USER@HOST` moves code, settings and data to another computer and retires this one
+- **[On a Proxmox server at home](docs/PROXMOX.md)**: a VM for joyshare, step by step · **[Preparing a server with Ansible](docs/ANSIBLE.md)**: one command readies an Ubuntu server, and a small introduction to Ansible
+- **Moving by hand**: [to another Mac](docs/MOVING-MAC.md) and [to a Linux server](docs/MOVING-LINUX.md) (written for a cloud server; most steps apply to a Linux box or Raspberry Pi on your own network too), with or without Cloudflare, and what happens if the old computer is left running
 - **[joyshare at a glance](docs/INFOGRAPHIC.md)**: one page with the process, where each part runs, the diagrams, how long things are kept and the stack
 - **How it's built**: the project plan (`docs/proposal.html`)
 

@@ -186,6 +186,8 @@ Rough size: step 1 and 2 about a day of work; step 3 about half a day, plus chec
 
 ### Moving and running in one place — done 13 Nov 2026 (branch `easier-moves`)
 - [x] `./joyshare start | stop | restart | update | status | logs | test | retire | unretire`, next to backup and restore. Optional containers follow `.env`.
+- [x] `./joyshare move USER@HOST`: code (as a git bundle), `.env` and data to another computer over SSH; builds there first, about 20 seconds down, retires this one, hands the update helper over. Tested both ways between two Linux machines (docs/MOVING.md).
+- [x] Ansible playbook (`ansible/joyshare.yml`) that prepares an Ubuntu or Debian server; tested on Ubuntu 24.04, second run changes nothing (docs/ANSIBLE.md). `ansible/proxmox-vm.yml` creates the VM on Proxmox from Ubuntu's cloud image with cloud-init; done for real on Proxmox 9.2 (VM 200, 4 cores, 4 GB). joyshare not yet moved there.
 - [x] `caddy` service (profile `caddy`, `JOYSHARE_DOMAIN`): https without Cloudflare. The visitor's address is read from `X-Forwarded-For` when the request comes from a private network. Proxying was checked; a real certificate on a real server was not.
 - [x] Second-copy detection (`app/twin.py`): each copy has a random id in `/data/cache/instance_id` (not in backups), shown by `/api/health`. The worker asks the public address 4 times every 10 minutes; a different id means another copy is answering. Urgent alert `second_copy` (at most every 6 hours), a red warning on the Overview tab, an audit entry.
 - [x] `docs/MOVING-MAC.md` and `docs/MOVING-LINUX.md` (these replace the planned `docs/MOVING.md`). Neither move has been done for real yet.

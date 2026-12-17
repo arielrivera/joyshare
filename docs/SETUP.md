@@ -280,6 +280,7 @@ It registers a new device for the admin, works once and lasts 30 minutes. Only s
 | See what it's doing | `./joyshare logs` |
 | See only the downloads and converting | `./joyshare logs worker` |
 | Run the tests | `./joyshare test` |
+| Move to another computer over SSH (code, `.env`, data), then retire this one | `./joyshare move USER@HOST` ([MOVING.md](MOVING.md)) |
 | Stop for good on this computer because it moved | `./joyshare retire` |
 
 Everything joyshare runs is defined in one file, `docker-compose.yml`: the app (`web` and `worker`), plus two optional containers that the script turns on from what is in `.env`:

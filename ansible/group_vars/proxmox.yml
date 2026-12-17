@@ -1,0 +1,18 @@
+# Settings for proxmox-vm.yml. Change them here, per server in inventory.ini (vm_cores=4 after the address),
+# or for one run with -e (ansible-playbook proxmox-vm.yml -e vm_memory=6144). Each one overrides the one before.
+vm_id: 200                      # Proxmox's number for the VM; any number not used yet
+vm_name: joyshare
+vm_cores: 2
+vm_memory: 4096                 # MB
+vm_disk: 40G
+vm_storage: ""                  # where the disk goes; empty = local-lvm, local-zfs or local, whichever exists
+vm_bridge: vmbr0
+vm_user: "{{ lookup('env', 'USER') }}"   # the user created in the VM (same name as on your Mac)
+# Your Mac's public SSH key, put into the VM so you (and Ansible) can sign in without a password.
+# The first of these that exists; docs/PROXMOX.md shows how to make id_ed25519_homelab.
+vm_ssh_key_file: "{{ lookup('ansible.builtin.first_found', [lookup('env', 'HOME') ~ '/.ssh/id_ed25519_homelab.pub', lookup('env', 'HOME') ~ '/.ssh/id_ed25519.pub', lookup('env', 'HOME') ~ '/.ssh/id_rsa.pub']) }}"
+vm_ip: ""                       # empty = the router gives it an address (DHCP); or e.g. 192.168.1.120/24
+vm_gateway: ""                  # needed with vm_ip, e.g. 192.168.1.1
+image_url: https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img
+image_file: /var/lib/vz/template/cache/ubuntu-24.04-cloudimg-amd64.img
+vendor_file: /var/lib/vz/snippets/joyshare-vm-vendor.yaml

@@ -23,3 +23,6 @@ logs/
 # Uptime Kuma on the droplet (monitor/kuma): its backups and log stay there
 monitor/backups/
 monitor/kuma.log
+
+# Your own list of servers for Ansible (ansible/inventory.example.ini shows the format)
+ansible/inventory.ini

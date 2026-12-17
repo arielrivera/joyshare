@@ -21,6 +21,9 @@
 #   ./joyshare autoupdate off|status    Stop doing that, or show whether it is on and what it did last
 #   ./joyshare self-update              One check now: if main moved, test the new code, wait for running videos, update
 #
+#   ./joyshare move USER@HOST [--check] [--with-videos] [--keep-env] [--dir FOLDER]
+#                                       Move joyshare to another computer over SSH: code, .env and data,
+#                                       then start it there and retire this one (docs/MOVING.md)
 #   ./joyshare retire                   This computer no longer runs joyshare (it moved): stop and stay stopped
 #   ./joyshare unretire                 Allow this computer to run joyshare again
 #
@@ -302,6 +305,15 @@ stop_once() { # stop_once KEY MESSAGE
   exit 1
 }
 
+# Packs the data volume into backups/NAME. Videos are temporary and the yt-dlp copy can be downloaded again,
+# so they are left out unless asked for. The app should be stopped meanwhile, so the copy is consistent.
+pack() { # pack NAME [--with-videos]
+  local skip=(--exclude=./cache --exclude=./ytdlp --exclude=./backups)
+  [[ "${2:-}" == "--with-videos" ]] || skip+=(--exclude=./media)
+  mkdir -p backups
+  in_data "$PWD/backups" /out tar czf "/out/$1" "${skip[@]}" -C /data .
+}
+
 summary() {
   say "Address:        $(setting JOYSHARE_PUBLIC_URL || true)"
   say "On this machine: http://localhost:$(v="$(setting JOYSHARE_PORT)"; echo "${v:-8080}")"
@@ -316,18 +328,33 @@ ENGINE="${COMPOSE%% *}"
 KEEP_BEFORE="${JOYSHARE_KEEP_VERSIONS:-2}"      # versions kept besides the running one
 CACHE_DAYS="${JOYSHARE_BUILD_CACHE_DAYS:-7}"    # build cache used within this many days stays, so rebuilds are quick
 
-image_id() { $ENGINE image inspect -f '{{.Id}}' "$1" 2>/dev/null || true; }
+# What an image is made of, as one number. Not its ID: with Docker's newer image store (the default on fresh
+# installs) giving a build another name can give it another ID, although it is the same build.
+image_id() {
+  local layers
+  layers="$($ENGINE image inspect -f '{{range .RootFS.Layers}}{{.}} {{end}}' "$1" 2>/dev/null)" || return 0
+  [[ -n "$layers" ]] && cksum <<<"$layers" | cut -d' ' -f1
+  return 0
+}
 
-# The kept versions, newest first: "ID NAME" per line (one image can carry several names).
+# The kept versions, newest first: "ID NAME" per line (one build can carry several names).
 versions() {
-  $ENGINE images joyshare --no-trunc --format '{{.ID}} {{.Tag}}' 2>/dev/null \
-    | awk '$2 != "dev" && $2 != "candidate" && $2 != "<none>"' || true
+  local tag
+  $ENGINE images joyshare --format '{{.Tag}}' 2>/dev/null | while read -r tag; do
+    [[ "$tag" == dev || "$tag" == candidate || "$tag" == "<none>" ]] && continue
+    printf '%s %s\n' "$(image_id "joyshare:$tag")" "$tag"
+  done
+  return 0
 }
 
 # The version that runs (or starts next): the name that points at the same image as joyshare:dev.
+# When several names are the same build (a commit that changed no app files), the checked-out commit's wins.
 running_version() {
-  local id; id="$(image_id joyshare:dev)"
-  [[ -n "$id" ]] && versions | awk -v id="$id" '$1 == id { print $2; exit }'
+  local id here; id="$(image_id joyshare:dev)"
+  [[ -n "$id" ]] || return 0
+  here="$(git rev-parse --short=7 HEAD 2>/dev/null || true)"
+  if [[ -n "$here" && "$(image_id "joyshare:$here")" == "$id" ]]; then echo "$here"; return 0; fi
+  versions | awk -v id="$id" '$1 == id { print $2; exit }'
   return 0
 }
 
@@ -684,6 +711,174 @@ PLIST
     esac
     ;;
 
+  move)
+    # Moves joyshare to another computer over SSH. Everything that can fail is done before this computer stops:
+    # checking the other one, sending the code and .env, building the app there. Then: stop here, pack the
+    # data, send it, restore and start it there, wait until it answers, and only then retire this computer.
+    target="${2:-}"; dir="joyshare"; only_check=0; videos=""; keep_env=0
+    [[ -n "$target" && "$target" != --* ]] || die "Give the other computer, as for ssh: ./joyshare move USER@HOST (add --check to only look)"
+    set -- "${@:3}"
+    while (( $# )); do
+      case "$1" in
+        --check) only_check=1 ;;
+        --with-videos) videos="--with-videos" ;;
+        --keep-env) keep_env=1 ;;
+        --yes) ;;
+        --dir) dir="${2:-}"; shift ;;
+        *) die "Unknown option: $1" ;;
+      esac
+      shift
+    done
+    # Docker names the data volume after the folder, so the folder must be called joyshare there too.
+    [[ "$(basename "$dir")" == joyshare ]] || die "The folder on the other computer must be called joyshare (for example --dir apps/joyshare)."
+    [[ "$(basename "$PWD")" == joyshare ]] || die "This folder must be called joyshare (Docker names the data after it)."
+    not_retired
+    [[ "$(git rev-parse --abbrev-ref HEAD)" == main ]] || die "This copy is not on main. Run git switch main first."
+
+    tmp="$(mktemp -d /tmp/joyshare-move.XXXXXX)"   # short: the SSH connection file's path has a length limit
+    trap 'ssh -O exit -o ControlPath="$tmp/ssh" "$target" >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
+    # One SSH connection for every step (a key is needed: the steps can't stop to ask for a password).
+    ssh_opts=(-o BatchMode=yes -o ConnectTimeout=15 -o ControlMaster=auto -o ControlPath="$tmp/ssh" -o ControlPersist=120)
+    # Runs a command there in a login shell, so docker and git are found as when you sign in: in the home folder
+    # (at_home), or in the joyshare folder (there, which fails with 97 while that folder doesn't exist).
+    at_home() { ssh "${ssh_opts[@]}" "$target" "bash -lc $(printf '%q' "$1")"; }
+    there() { at_home "cd $(printf '%q' "$dir") 2>/dev/null || exit 97; $1"; }
+    send() { scp -q "${ssh_opts[@]}" "$1" "$target:$2"; }
+
+    say "Checking $target…"
+    ssh "${ssh_opts[@]}" "$target" true 2>"$tmp/err" || die "Can't sign in to $target without a password: $(tail -n 1 "$tmp/err")
+Set up a key once (ssh-copy-id $target), then try again."
+    problems=()
+    info="$(ssh "${ssh_opts[@]}" "$target" 'bash -lc '\''
+      echo "os=$(uname -s)"
+      command -v git >/dev/null && echo git=yes
+      docker info >/dev/null 2>&1 && echo docker=yes
+      docker compose version >/dev/null 2>&1 && echo compose=yes
+      echo "free=$(df -Pk "$HOME" | awk "NR == 2 { print int(\$4 / 1048576) }")"
+      '\''' 2>/dev/null)" || true
+    have() { grep -qx "$1" <<<"$info"; }
+    other_os="$(sed -n 's/^os=//p' <<<"$info")"; free="$(sed -n 's/^free=//p' <<<"$info")"
+    have git=yes || problems+=("git is not installed")
+    have docker=yes || problems+=("Docker doesn't answer for this user (not installed, not running, or the user isn't in the docker group)")
+    have docker=yes && ! have compose=yes && problems+=("the Docker Compose plugin is missing")
+    [[ -n "$free" ]] && (( free < 5 )) && problems+=("only $free GB is free there; joyshare needs at least 5 GB")
+    state="$(there '
+      [[ -d .git ]] || { echo notgit; exit; }
+      [[ -f .retired ]] && echo retired
+      [[ -n "$(git status --porcelain --untracked-files=no)" ]] && echo changed
+      [[ -n "$(docker compose ps -q 2>/dev/null)" ]] && echo running
+      [[ -f .env ]] && echo env
+      docker volume inspect "$(basename "$PWD")_joyshare_data" >/dev/null 2>&1 && echo data
+      true' 2>/dev/null)" || state=none
+    grep -qx changed <<<"$state" && problems+=("files there were changed by hand (git status in $dir shows which)")
+    grep -qx notgit <<<"$state" && problems+=("~/$dir exists there but isn't a joyshare copy. Move it away, or pick another folder with --dir")
+    local_changes="$(git status --porcelain --untracked-files=no)"
+
+    say ""
+    say "  From:   this computer ($(hostname -s)), version $(git rev-parse --short=7 HEAD)"
+    say "  To:     $target ($other_os, ${free:-?} GB free), folder ~/$dir"
+    if grep -qx none <<<"$state"; then say "  There:  no joyshare yet: it will be set up"
+    elif ! grep -qx data <<<"$state"; then say "  There:  the code is there, no data yet"
+    else
+      say "  There:  joyshare is already set up$(grep -qx retired <<<"$state" && echo ", retired")$(grep -qx running <<<"$state" && echo ", RUNNING")"
+      say "          Its data will be replaced by this computer's."
+    fi
+    if (( keep_env )); then say "  .env:   the one there is kept"
+    else say "  .env:   this computer's is copied$(grep -qx env <<<"$state" && echo " (if the one there differs, it is kept as .env.before-move)")"; fi
+    say "  Videos: $([[ -n "$videos" ]] && echo "moved too" || echo "not moved (they are temporary; add --with-videos to move them)")"
+    [[ -n "$local_changes" ]] && say "  Note:   files changed by hand here don't move, only the committed code does."
+    say ""
+    if (( ${#problems[@]} )); then
+      say "Can't move yet:"
+      for p in "${problems[@]}"; do say "  - $p"; done
+      say "Preparing a Linux server: docs/MOVING.md (by hand or with the Ansible playbook in ansible/)."
+      exit 1
+    fi
+    if (( only_check )); then say "Everything needed is there. Move with: ./joyshare move $target"; exit 0; fi
+    confirm "joyshare stops here and starts on $target. The site is down for a few minutes."
+
+    # 1. The code: exactly this version, as a git bundle, so the other computer needs no GitHub access for it.
+    say "Sending the code…"
+    git bundle create "$tmp/code.bundle" main >/dev/null 2>&1
+    send "$tmp/code.bundle" ".joyshare-move.bundle"
+    origin="$(git remote get-url origin 2>/dev/null || true)"
+    qdir="$(printf '%q' "$dir")"
+    # A copy there that has newer commits can't simply move forward: that stops here, before anything changed.
+    at_home '
+      set -e
+      if [[ ! -d '"$qdir"'/.git ]]; then
+        mkdir -p "$(dirname '"$qdir"')"
+        git clone -q -b main ~/.joyshare-move.bundle '"$qdir"' && cd '"$qdir"'
+        '"$([[ -n "$origin" ]] && printf 'git remote set-url origin %q' "$origin")"'
+      else
+        cd '"$qdir"'
+        git fetch -q ~/.joyshare-move.bundle main:refs/joyshare-move/main
+        git checkout -q main
+        git merge -q --ff-only refs/joyshare-move/main || { echo "The copy there has commits this one does not. Bring this copy up to date first (git pull)."; exit 1; }
+        git update-ref -d refs/joyshare-move/main
+      fi
+      rm -f ~/.joyshare-move.bundle' || die "Couldn't put the code on $target. Nothing was changed here."
+
+    # 2. The settings.
+    if (( ! keep_env )) && [[ -f .env ]]; then
+      send .env "$dir/.env.new"
+      there 'chmod 600 .env.new; if [[ -f .env ]] && ! cmp -s .env .env.new; then mv -f .env .env.before-move; fi; mv -f .env.new .env' \
+        || die "Couldn't copy .env to $target. Nothing was changed here."
+    fi
+
+    # 3. Build the app there while this one still runs (the first time takes a few minutes).
+    say "Building the app on $target (the first time takes a few minutes)…"
+    there "docker compose build -q web" \
+      || die "Building the app on $target failed (see above). Nothing was changed here."
+
+    # 4. From here on this computer is stopped. If anything fails, say how to come back.
+    trap 'code=$?; if (( code )); then say ""; say "The move didn'"'"'t finish. joyshare is stopped here; start it again with: ./joyshare start"; fi; ssh -O exit -o ControlPath="$tmp/ssh" "$target" >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
+    say "Stopping joyshare here…"
+    date "+%Y-%m-%d %H:%M" > "$STOPPED"   # the update helper must not start it again meanwhile
+    everything stop >/dev/null 2>&1
+    name="joyshare-move-$(date +%Y%m%d-%H%M%S).tar.gz"
+    say "Packing the data…"
+    pack "$name" "$videos" >"$tmp/log" 2>&1 || { tail -n 5 "$tmp/log"; die "Packing the data failed."; }
+    say "Sending it ($(du -h "backups/$name" | cut -f1))…"
+    there "mkdir -p backups" && send "backups/$name" "$dir/backups/$name" || die "Sending the data to $target failed."
+
+    # 5. Restore and start there, then wait until it answers.
+    say "Starting joyshare on $target…"
+    there "rm -f .retired && ASSUME_YES=1 ./joyshare restore backups/$name && docker tag joyshare:dev joyshare:\$(git rev-parse --short=7 HEAD)" >"$tmp/log" 2>&1 \
+      || { tail -n 5 "$tmp/log"; die "Restoring on $target failed. Look there with: ./joyshare status"; }
+    for i in $(seq 40); do
+      there "docker compose exec -T web python -c \"import json, urllib.request; h = json.load(urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=3)); raise SystemExit(0 if h.get('worker_alive') else 1)\"" >/dev/null 2>&1 && break
+      (( i == 40 )) && die "joyshare started on $target but doesn't answer after 4 minutes. Look there with: ./joyshare status"
+      sleep 6
+    done
+
+    # 6. It runs there: retire this computer, and hand the update helper over.
+    date "+%Y-%m-%d %H:%M" > "$RETIRED"
+    rm -f "$STOPPED"
+    helper=""
+    if [[ -f "$AUTO_PLIST" || -f "$AUTO_UNITS/joyshare-autoupdate.timer" ]]; then
+      mode=auto; every=5
+      [[ -f "$AUTO_MODE" ]] && read -r mode every < "$AUTO_MODE"
+      ./joyshare autoupdate off >/dev/null 2>&1 || true
+      if [[ "$mode" == request ]]; then helper="on-request"; else helper="on ${every:-5}"; fi
+      if there "./joyshare autoupdate $helper" >"$tmp/helper" 2>&1; then
+        helper="on there ($([[ "$mode" == request ]] && echo "on request" || echo "every ${every:-5} minutes")), off here"
+        [[ "$other_os" == Linux ]] && helper+="
+  So it keeps running while nobody is signed in there, run once on $target: sudo loginctl enable-linger \$USER"
+      else
+        helper="off here, and it couldn't be turned on there ($(tail -n 1 "$tmp/helper" | sed -e 's/^Error: //' -e 's/[.]*$//')).
+  On $target run: ./joyshare autoupdate $helper"
+      fi
+    fi
+    say ""
+    say "Done: joyshare runs on $target now."
+    there "./joyshare status" 2>/dev/null | grep -E "^(Website|Worker|Version|Optional)" | sed 's/^/  /' || true
+    say ""
+    say "This computer is retired: stopped, data kept. The backup that moved is in backups/$name."
+    [[ -n "$helper" ]] && say "Update helper: $helper"
+    say "To come back later, run on $target: ./joyshare move $(id -un)@$(hostname -s)"
+    ;;
+
   retire)
     confirm "This stops joyshare on this computer and keeps it stopped, because it now runs somewhere else."
     everything stop
@@ -700,13 +895,10 @@ PLIST
   backup)
     mkdir -p backups
     name="joyshare-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
-    # Videos are temporary and the yt-dlp copy can be downloaded again, so they are left out unless asked for.
-    skip=(--exclude=./cache --exclude=./ytdlp --exclude=./backups)
-    [[ "${2:-}" == "--with-videos" ]] || skip+=(--exclude=./media)
     say "Stopping joyshare for a moment so the copy is consistent…"
     touch "$HOLD"; trap 'rm -f "$HOLD"' EXIT   # the update helper leaves them stopped meanwhile
     $COMPOSE stop web worker >/dev/null
-    in_data "$PWD/backups" /out tar czf "/out/$name" "${skip[@]}" -C /data . || { $COMPOSE start web worker >/dev/null; die "The backup failed."; }
+    pack "$name" "${2:-}" || { $COMPOSE start web worker >/dev/null; die "The backup failed."; }
     $COMPOSE start web worker >/dev/null
     say "Saved backups/$name ($(du -h "backups/$name" | cut -f1))"
     say "Keep your .env file with it: it is not inside the backup."

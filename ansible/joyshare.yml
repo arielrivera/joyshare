@@ -1,0 +1,131 @@
+# Prepares a Linux server (Ubuntu or Debian) to run joyshare: Docker, git and the code.
+# It doesn't move any data: after it, run "./joyshare move USER@HOST" on the computer that runs joyshare now.
+#
+#   ansible-playbook joyshare.yml                 every server in inventory.ini
+#   ansible-playbook joyshare.yml -l proxmox-vm   just one
+#   ansible-playbook joyshare.yml --check --diff  show what would change, change nothing
+#
+# Running it again is safe: each step only acts when the server isn't already as described.
+# More in docs/ANSIBLE.md.
+
+- name: Prepare a server for joyshare
+  hosts: joyshare
+  become: true            # most steps need root (sudo)
+  vars:
+    # Docker's name for this processor type (worked out, not a setting).
+    docker_arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64', 'armv7l': 'armhf'}[ansible_architecture] }}"
+
+  tasks:
+    - name: Check this is a system the playbook knows
+      ansible.builtin.assert:
+        that: ansible_distribution in ['Ubuntu', 'Debian']
+        fail_msg: "This playbook prepares Ubuntu or Debian. {{ ansible_distribution }} needs Docker and git installed by hand."
+
+    - name: Install the basics
+      ansible.builtin.apt:
+        name: [ca-certificates, curl, git, ufw, unattended-upgrades]
+        update_cache: true
+        cache_valid_time: 3600
+
+    # Docker from Docker's own package source: the versions in Ubuntu's lack the compose plugin or lag behind.
+    - name: Make the folder for package signing keys
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Add Docker's signing key
+      ansible.builtin.get_url:
+        url: "https://download.docker.com/linux/{{ ansible_distribution | lower }}/gpg"
+        dest: /etc/apt/keyrings/docker.asc
+        mode: "0644"
+
+    - name: Add Docker's package source
+      ansible.builtin.apt_repository:
+        repo: >-
+          deb [arch={{ docker_arch }} signed-by=/etc/apt/keyrings/docker.asc]
+          https://download.docker.com/linux/{{ ansible_distribution | lower }} {{ ansible_distribution_release }} stable
+        filename: docker
+
+    - name: Install Docker and its compose plugin
+      ansible.builtin.apt:
+        name: [docker-ce, docker-ce-cli, containerd.io, docker-buildx-plugin, docker-compose-plugin]
+
+    - name: Start Docker now and at every boot
+      ansible.builtin.service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Let {{ joyshare_user }} use Docker without sudo
+      ansible.builtin.user:
+        name: "{{ joyshare_user }}"
+        groups: docker
+        append: true
+
+    - name: Sign in again, so the new group takes effect for the next steps
+      ansible.builtin.meta: reset_connection
+
+    # joyshare's update helper is a user timer (systemd --user). Without "linger" it only runs while
+    # that user is signed in.
+    - name: Keep {{ joyshare_user }}'s timers running while nobody is signed in
+      ansible.builtin.command: loginctl enable-linger {{ joyshare_user }}
+      args:
+        creates: "/var/lib/systemd/linger/{{ joyshare_user }}"
+
+    - name: Install the Proxmox guest agent (lets Proxmox see the address and shut the VM down cleanly)
+      ansible.builtin.apt:
+        name: qemu-guest-agent
+      when: ansible_virtualization_type == 'kvm' and ansible_virtualization_role == 'guest'
+
+    - name: Start the guest agent
+      ansible.builtin.service:
+        name: qemu-guest-agent
+        state: started
+      when: ansible_virtualization_type == 'kvm' and ansible_virtualization_role == 'guest'
+
+    - name: Install security updates by themselves
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/20auto-upgrades
+        content: |
+          APT::Periodic::Update-Package-Lists "1";
+          APT::Periodic::Unattended-Upgrade "1";
+        mode: "0644"
+
+    - name: Get the code (an existing copy is left as it is; "./joyshare move" brings it up to date)
+      become: true
+      become_user: "{{ joyshare_user }}"
+      ansible.builtin.git:
+        repo: "{{ joyshare_repo }}"
+        dest: "~{{ joyshare_user }}/{{ joyshare_dir }}"
+        version: main
+        update: false
+
+    - name: Open the web ports for Caddy
+      community.general.ufw:
+        rule: allow
+        port: "{{ item.port }}"
+        proto: "{{ item.proto }}"
+      loop:
+        - { port: "22", proto: tcp }
+        - { port: "80", proto: tcp }
+        - { port: "443", proto: tcp }
+        - { port: "443", proto: udp }
+      when: joyshare_open_web_ports | bool
+
+    - name: Turn the firewall on (SSH stays allowed)
+      community.general.ufw:
+        state: enabled
+      when: joyshare_open_web_ports | bool
+
+    - name: Check that {{ joyshare_user }} can use Docker
+      become: true
+      become_user: "{{ joyshare_user }}"
+      ansible.builtin.command: docker compose version
+      changed_when: false
+
+    - name: What's next
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }} is ready. On the computer that runs joyshare now:
+          ./joyshare move {{ joyshare_user }}@{{ ansible_host | default(inventory_hostname) }}

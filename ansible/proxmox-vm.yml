@@ -1,0 +1,166 @@
+# Creates a VM for joyshare on a Proxmox server: Ubuntu 24.04 from Ubuntu's ready-made cloud image, set up on
+# first boot by cloud-init (your user, your SSH key, the network). No installer, no console.
+#
+#   ansible-playbook proxmox-vm.yml                       create it (or check it, if it already exists)
+#   ansible-playbook proxmox-vm.yml -e vm_ip=192.168.1.120/24 -e vm_gateway=192.168.1.1   with a fixed address
+#
+# Then prepare it with joyshare.yml and move joyshare there (docs/PROXMOX.md). Running this again is safe:
+# an existing VM with the same number and name is left as it is, and only started if it's off.
+# More in docs/ANSIBLE.md.
+
+- name: Create the joyshare VM on Proxmox
+  hosts: proxmox
+  gather_facts: false
+  tasks:
+    - name: Check this is a Proxmox server
+      ansible.builtin.command: pveversion
+      changed_when: false
+      check_mode: false   # only reads, so it runs in --check too
+      register: pve
+
+    - name: Check the settings
+      ansible.builtin.assert:
+        that:
+          - vm_name is match('^[a-zA-Z0-9-]+$')
+          - vm_ip == '' or vm_gateway != ''
+        fail_msg: "vm_name may only use letters, numbers and dashes, and vm_ip needs vm_gateway."
+
+    - name: Look for a VM with number {{ vm_id }}
+      ansible.builtin.command: qm config {{ vm_id }}
+      register: existing
+      changed_when: false
+      check_mode: false   # only reads, so it runs in --check too
+      failed_when: false
+
+    - name: Stop if that number belongs to another VM
+      ansible.builtin.assert:
+        that: "existing.rc != 0 or ('name: ' ~ vm_name) in existing.stdout"
+        fail_msg: "VM {{ vm_id }} already exists and isn't called {{ vm_name }}. Pick a free number: -e vm_id=201"
+
+    - name: Find the storage for the disk
+      ansible.builtin.shell: pvesm status --content images | awk 'NR > 1 { print $1 }'
+      register: storages
+      changed_when: false
+      check_mode: false   # only reads, so it runs in --check too
+
+    - name: Choose it
+      ansible.builtin.set_fact:
+        disk_storage: >-
+          {{ vm_storage if vm_storage
+             else (['local-lvm', 'local-zfs', 'local'] | select('in', storages.stdout_lines) | first | default(storages.stdout_lines | first)) }}
+
+    - name: Create the VM
+      when: existing.rc != 0
+      block:
+        - name: Download Ubuntu's cloud image (once; about 600 MB)
+          ansible.builtin.get_url:
+            url: "{{ image_url }}"
+            dest: "{{ image_file }}"
+            checksum: "sha256:{{ image_url | dirname }}/SHA256SUMS"
+            mode: "0644"
+
+        # "local" must accept snippets: small files cloud-init reads. Here, one that installs the guest agent,
+        # so Proxmox can see the VM's address and shut it down cleanly.
+        - name: Read what the "local" storage may hold
+          ansible.builtin.shell: pvesh get /storage/local --output-format json | python3 -c 'import json, sys; print(json.load(sys.stdin)["content"])'
+          register: local_content
+          changed_when: false
+          check_mode: false   # only reads, so it runs in --check too
+
+        - name: Let it hold snippets too
+          ansible.builtin.command: pvesm set local --content {{ local_content.stdout }},snippets
+          when: "'snippets' not in local_content.stdout.split(',')"
+
+        - name: Make the folder for snippets
+          ansible.builtin.file:
+            path: "{{ vendor_file | dirname }}"
+            state: directory
+            mode: "0755"
+
+        - name: Write the first-boot extra (the guest agent)
+          ansible.builtin.copy:
+            dest: "{{ vendor_file }}"
+            mode: "0644"
+            content: |
+              #cloud-config
+              package_update: true
+              packages: [qemu-guest-agent]
+              runcmd:
+                - systemctl enable --now qemu-guest-agent
+
+        - name: Copy your SSH key over
+          ansible.builtin.copy:
+            src: "{{ vm_ssh_key_file }}"
+            dest: /root/.joyshare-vm-key.pub
+            mode: "0600"
+
+        - name: Make the VM
+          ansible.builtin.command: >-
+            qm create {{ vm_id }} --name {{ vm_name }} --ostype l26
+            --cores {{ vm_cores }} --cpu host --memory {{ vm_memory }}
+            --net0 virtio,bridge={{ vm_bridge }} --scsihw virtio-scsi-single
+            --agent enabled=1 --onboot 1 --serial0 socket --vga serial0
+
+        - name: Give it Ubuntu as its disk
+          ansible.builtin.command: >-
+            qm set {{ vm_id }} --scsi0 {{ disk_storage }}:0,import-from={{ image_file }},discard=on,ssd=1,iothread=1
+
+        - name: Make the disk {{ vm_disk }}
+          ansible.builtin.command: qm resize {{ vm_id }} scsi0 {{ vm_disk }}
+
+        - name: Set up first boot (user, key, network)
+          ansible.builtin.command: >-
+            qm set {{ vm_id }} --ide2 {{ disk_storage }}:cloudinit --boot order=scsi0
+            --ciuser {{ vm_user }} --sshkeys /root/.joyshare-vm-key.pub
+            --ipconfig0 {{ ('ip=' ~ vm_ip ~ ',gw=' ~ vm_gateway) if vm_ip else 'ip=dhcp' }}
+            --cicustom vendor=local:snippets/{{ vendor_file | basename }}
+
+        - name: Remove the copied key (the VM keeps its own copy)
+          ansible.builtin.file:
+            path: /root/.joyshare-vm-key.pub
+            state: absent
+
+    - name: Stop here in --check (the VM isn't really made then)
+      ansible.builtin.meta: end_host
+      when: ansible_check_mode and existing.rc != 0
+
+    - name: Is it running?
+      ansible.builtin.command: qm status {{ vm_id }}
+      register: status
+      changed_when: false
+      check_mode: false
+
+    - name: Start it
+      ansible.builtin.command: qm start {{ vm_id }}
+      when: "'running' not in status.stdout"
+
+    # The first boot installs the guest agent, then the agent reports the address. Up to 5 minutes.
+    - name: Wait for its address
+      ansible.builtin.shell: >-
+        qm guest cmd {{ vm_id }} network-get-interfaces | python3 -c 'import json, sys;
+        print(" ".join(a["ip-address"] for i in json.load(sys.stdin) if i["name"] != "lo"
+        for a in i.get("ip-addresses", []) if a["ip-address-type"] == "ipv4"))'
+      register: address
+      until: address.rc == 0 and address.stdout != ""
+      retries: 60
+      delay: 5
+      changed_when: false
+
+    - name: Remember it
+      ansible.builtin.set_fact:
+        vm_address: "{{ address.stdout.split() | first }}"
+
+    - name: Wait until you can sign in to it
+      ansible.builtin.wait_for:
+        host: "{{ vm_address }}"
+        port: 22
+        timeout: 300
+      delegate_to: localhost
+
+    - name: What's next
+      ansible.builtin.debug:
+        msg:
+          - "VM {{ vm_id }} ({{ vm_name }}) runs at {{ vm_address }}. Sign in with: ssh {{ vm_user }}@{{ vm_address }}"
+          - "Add it to inventory.ini under [joyshare]:  {{ vm_name }}-vm ansible_host={{ vm_address }} ansible_user={{ vm_user }}"
+          - "Then: ansible-playbook joyshare.yml -l {{ vm_name }}-vm   and on the computer that runs joyshare: ./joyshare move {{ vm_user }}@{{ vm_address }}"
+          - "{{ 'Give it a fixed address: reserve ' ~ vm_address ~ ' for it in your router (or recreate it with -e vm_ip=...).' if not vm_ip else 'Its address is fixed.' }}"

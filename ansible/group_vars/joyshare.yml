@@ -1,0 +1,9 @@
+# Settings for joyshare.yml. Change them here, per server in inventory.ini, or for one run with -e.
+# Each one overrides the one before.
+
+# The user that will run joyshare: the one Ansible signs in as, unless you say otherwise.
+joyshare_user: "{{ ansible_user | default(lookup('env', 'USER')) }}"
+joyshare_dir: "joyshare"          # in that user's home folder; must be called joyshare
+joyshare_repo: "https://github.com/arielrivera/joyshare.git"
+# Ports for the Caddy web server (only when the server is reached directly, not through the tunnel).
+joyshare_open_web_ports: false

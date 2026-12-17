@@ -2,6 +2,8 @@
 
 For example a droplet at DigitalOcean or a server at Hetzner. Plan for about 30 minutes.
 
+**Quicker:** prepare the server with Ansible ([ANSIBLE.md](ANSIBLE.md)), then move everything with one command, `./joyshare move` ([MOVING.md](MOVING.md)). The steps below do the same by hand, and step 4 covers choosing between the tunnel and Caddy.
+
 See the whole picture first: [infographic](INFOGRAPHIC.md) · [project plan](https://claude.ai/artifact/Y8hfga81tr1HFhsTYAk9ya) · Moving to another Mac instead? See [MOVING-MAC.md](MOVING-MAC.md).
 
 > **Not yet done for real.** The web server container was started in front of the app and passed requests through correctly. Getting a real certificate on a real server has not been tried yet. If a step doesn't match what you see, tell me what the screen shows.
