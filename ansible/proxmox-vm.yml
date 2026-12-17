@@ -145,6 +145,7 @@
       retries: 60
       delay: 5
       changed_when: false
+      check_mode: false   # only reads, so it runs in --check too
 
     - name: Remember it
       ansible.builtin.set_fact:

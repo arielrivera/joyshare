@@ -13,13 +13,13 @@
   become: true            # most steps need root (sudo)
   vars:
     # Docker's name for this processor type (worked out, not a setting).
-    docker_arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64', 'armv7l': 'armhf'}[ansible_architecture] }}"
+    docker_arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64', 'armv7l': 'armhf'}[ansible_facts['architecture']] }}"
 
   tasks:
     - name: Check this is a system the playbook knows
       ansible.builtin.assert:
-        that: ansible_distribution in ['Ubuntu', 'Debian']
-        fail_msg: "This playbook prepares Ubuntu or Debian. {{ ansible_distribution }} needs Docker and git installed by hand."
+        that: ansible_facts['distribution'] in ['Ubuntu', 'Debian']
+        fail_msg: "This playbook prepares Ubuntu or Debian. {{ ansible_facts['distribution'] }} needs Docker and git installed by hand."
 
     - name: Install the basics
       ansible.builtin.apt:
@@ -36,20 +36,29 @@
 
     - name: Add Docker's signing key
       ansible.builtin.get_url:
-        url: "https://download.docker.com/linux/{{ ansible_distribution | lower }}/gpg"
+        url: "https://download.docker.com/linux/{{ ansible_facts['distribution'] | lower }}/gpg"
         dest: /etc/apt/keyrings/docker.asc
         mode: "0644"
 
     - name: Add Docker's package source
-      ansible.builtin.apt_repository:
-        repo: >-
-          deb [arch={{ docker_arch }} signed-by=/etc/apt/keyrings/docker.asc]
-          https://download.docker.com/linux/{{ ansible_distribution | lower }} {{ ansible_distribution_release }} stable
-        filename: docker
+      ansible.builtin.deb822_repository:
+        name: docker
+        uris: "https://download.docker.com/linux/{{ ansible_facts['distribution'] | lower }}"
+        suites: "{{ ansible_facts['distribution_release'] }}"
+        components: stable
+        architectures: "{{ docker_arch }}"
+        signed_by: /etc/apt/keyrings/docker.asc
+      register: docker_source
+
+    - name: Remove the old-style Docker source (left by earlier versions of this playbook)
+      ansible.builtin.file:
+        path: /etc/apt/sources.list.d/docker.list
+        state: absent
 
     - name: Install Docker and its compose plugin
       ansible.builtin.apt:
         name: [docker-ce, docker-ce-cli, containerd.io, docker-buildx-plugin, docker-compose-plugin]
+        update_cache: "{{ docker_source is changed }}"   # read the package list again when the source is new
 
     - name: Start Docker now and at every boot
       ansible.builtin.service:
@@ -76,13 +85,13 @@
     - name: Install the Proxmox guest agent (lets Proxmox see the address and shut the VM down cleanly)
       ansible.builtin.apt:
         name: qemu-guest-agent
-      when: ansible_virtualization_type == 'kvm' and ansible_virtualization_role == 'guest'
+      when: ansible_facts['virtualization_type'] == 'kvm' and ansible_facts['virtualization_role'] == 'guest'
 
     - name: Start the guest agent
       ansible.builtin.service:
         name: qemu-guest-agent
         state: started
-      when: ansible_virtualization_type == 'kvm' and ansible_virtualization_role == 'guest'
+      when: ansible_facts['virtualization_type'] == 'kvm' and ansible_facts['virtualization_role'] == 'guest'
 
     - name: Install security updates by themselves
       ansible.builtin.copy:
