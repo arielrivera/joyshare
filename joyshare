@@ -870,9 +870,42 @@ Set up a key once (ssh-copy-id $target), then try again."
   On $target run: ./joyshare autoupdate $helper"
       fi
     fi
+    # 7. Do visitors reach it? The tunnel there must be connected, and the public address must be answered
+    #    by the copy there: each running copy has its own random id in /api/health ("instance").
+    say "Checking that visitors reach $target…"
+    reach=()
+    id_there="$(there "docker compose exec -T web python -c \"import json, urllib.request; print(json.load(urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=3))['instance'])\"" 2>/dev/null | tr -d '[:space:]' || true)"
+    if there "grep -qE '^[[:space:]]*CLOUDFLARE_TUNNEL_TOKEN=.' .env" 2>/dev/null; then
+      for i in $(seq 20); do
+        there "docker compose --profile tunnel logs tunnel 2>&1 | grep -q 'Registered tunnel connection'" 2>/dev/null && break
+        (( i == 20 )) && reach+=("Tunnel:  NOT connected to Cloudflare after a minute. Look there with: ./joyshare logs tunnel")
+        sleep 3
+      done
+      (( ${#reach[@]} )) || reach+=("Tunnel:  connected to Cloudflare from $target")
+    else
+      reach+=("Tunnel:  not used there (no CLOUDFLARE_TUNNEL_TOKEN in its .env)")
+    fi
+    url="$(there "sed -n 's/^[[:space:]]*JOYSHARE_PUBLIC_URL=//p' .env | tail -n 1" 2>/dev/null | sed -e 's/^["'"'"']//' -e 's/["'"'"'][[:space:]]*$//' -e 's/[[:space:]]*$//' -e 's#/*$##' || true)"
+    if [[ -z "$url" ]]; then
+      reach+=("Public:  not checked (no JOYSHARE_PUBLIC_URL in its .env)")
+    else
+      seen=""
+      for i in $(seq 20); do
+        seen="$(curl -fsS --max-time 8 "$url/api/health" 2>/dev/null | grep -o '"instance": *"[^"]*"' | sed 's/.*"\([^"]*\)"$/\1/')" || true
+        [[ -n "$seen" && ( -z "$id_there" || "$seen" == "$id_there" ) ]] && break
+        sleep 3
+      done
+      if [[ -n "$id_there" && "$seen" == "$id_there" ]]; then reach+=("Public:  $url is answered by $target")
+      elif [[ -n "$seen" && -z "$id_there" ]]; then reach+=("Public:  $url answers (couldn't tell which copy: $target didn't give its id)")
+      elif [[ -n "$seen" ]]; then reach+=("Public:  $url is answered by ANOTHER copy, not $target. Is joyshare still running on a third computer with the same tunnel?")
+      else reach+=("Public:  $url doesn't answer from here after a minute. Try it in a browser; if it fails, look on $target: ./joyshare logs tunnel")
+      fi
+    fi
+
     say ""
     say "Done: joyshare runs on $target now."
     there "./joyshare status" 2>/dev/null | grep -E "^(Website|Worker|Version|Optional)" | sed 's/^/  /' || true
+    for r in "${reach[@]}"; do say "  $r"; done
     say ""
     say "This computer is retired: stopped, data kept. The backup that moved is in backups/$name."
     [[ -n "$helper" ]] && say "Update helper: $helper"

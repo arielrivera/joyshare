@@ -49,7 +49,9 @@ Type `yes`. What happens, in order:
 
 If anything fails **before** joyshare stops here, nothing here changed. If it fails **after**, joyshare stays stopped here and the message says so; start it again with `./joyshare start`.
 
-Nobody has to register again: passkeys are tied to the address, and the address doesn't change. The Cloudflare Tunnel moves with `.env`, so visitors follow automatically.
+Nobody has to register again: passkeys are tied to the address, and the address doesn't change. The Cloudflare Tunnel moves with `.env`, so visitors follow automatically: nothing changes in the Cloudflare dashboard, because the tunnel sends visitors to `http://web:8080`, the app next to it, wherever that runs.
+
+At the end, `move` checks that visitors really get there: that the tunnel on the other computer is connected to Cloudflare, and that your public address (`JOYSHARE_PUBLIC_URL`) is answered by the copy there, not by some other one (each running copy has its own id in `/api/health`). If either fails, the last lines say so and what to look at.
 
 ## Options
 
