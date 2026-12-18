@@ -62,7 +62,11 @@ ansible-playbook joyshare.yml -l joyshare-vm
 
 Then do step 4 below (the BIOS setting), give the VM a fixed address in your router, and read step 6.
 
-Settings live in `ansible/group_vars/proxmox.yml`. Change one for your server in `inventory.ini` (for example `vm_cores=4` after its address) or for one run with `-e`, for example `-e vm_memory=6144`: `vm_id` (the VM's number, default 200), `vm_name`, `vm_cores`, `vm_memory` (MB), `vm_disk`, `vm_storage`, `vm_bridge`. For a fixed address from the start: `-e vm_ip=192.168.1.120/24 -e vm_gateway=192.168.1.1` (an address your router doesn't hand out to others).
+**Signing in to the VM:** `ssh arielrivera@ADDRESS` from your Mac. The VM has no password: you sign in with your SSH key, and `sudo` doesn't ask for one either. The Proxmox console (the VM's **Console** in the web interface) does ask for a password, so if you want to use it, set one once from an SSH session with `sudo passwd arielrivera`.
+
+**Same address when you recreate it:** the VM keeps the same network card address (MAC) every time it's made, and asks your router for an address by that MAC. So a recreated VM normally gets its old address back. If the router gave that address to something else in the meantime, it simply hands out another one, and the playbook says so and shows the new `inventory.ini` line. A reservation in your router makes it certain, and keeps working after you recreate the VM.
+
+Settings live in `ansible/group_vars/proxmox.yml`. Change one for your server in `inventory.ini` (for example `vm_cores=4` after its address) or for one run with `-e`, for example `-e vm_memory=6144`: `vm_id` (the VM's number, default 200), `vm_name`, `vm_cores`, `vm_memory` (MB), `vm_disk`, `vm_storage`, `vm_bridge`, `vm_mac` (the network card address; normally worked out from the name). For a fixed address from the start: `-e vm_ip=192.168.1.120/24 -e vm_gateway=192.168.1.1` (an address your router doesn't hand out to others).
 
 The rest of this page does the same by hand.
 

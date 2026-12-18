@@ -74,7 +74,7 @@ Useful commands:
 | `ansible-playbook joyshare.yml -l proxmox-vm` | Run it on one server only |
 | `ansible-playbook joyshare.yml --list-tasks` | List the steps |
 
-Things to try next, if you want to go further: keep `.env` in an encrypted file with `ansible-vault` and add a task that copies it; see how `joyshare.yml` installs the guest agent only on a Proxmox VM (the `when:` line, using facts); or compare `proxmox-vm.yml`, which drives Proxmox's own `qm` command, with the `community.general.proxmox_kvm` module, which does the same through Proxmox's web API.
+Things to try next, if you want to go further: keep `.env` in an encrypted file with `ansible-vault` and add a task that copies it; see how `joyshare.yml` installs the guest agent only on a Proxmox VM (the `when:` line, using facts); look at how `proxmox-vm.yml` keeps a recreated VM's address (a fixed MAC, and `dhcp-identifier: mac` in the network file it gives cloud-init); or compare `proxmox-vm.yml`, which drives Proxmox's own `qm` command, with the `community.general.proxmox_kvm` module, which does the same through Proxmox's web API.
 
 ## For a cloud server with Caddy instead of the tunnel
 

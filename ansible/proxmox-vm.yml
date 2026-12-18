@@ -18,12 +18,20 @@
       check_mode: false   # only reads, so it runs in --check too
       register: pve
 
+    - name: Work out the VM's network card address (MAC)
+      ansible.builtin.set_fact:
+        # 02: marks a locally made address; the rest comes from the name, so it's the same every time.
+        vm_mac_used: >-
+          {{ (vm_mac if vm_mac else '02' ~ (vm_name | hash('md5'))[:10]
+              | regex_replace('(..)', ':\\1')) | upper }}
+
     - name: Check the settings
       ansible.builtin.assert:
         that:
           - vm_name is match('^[a-zA-Z0-9-]+$')
           - vm_ip == '' or vm_gateway != ''
-        fail_msg: "vm_name may only use letters, numbers and dashes, and vm_ip needs vm_gateway."
+          - vm_mac_used is match('^([0-9A-F]{2}:){5}[0-9A-F]{2}$')
+        fail_msg: "vm_name may only use letters, numbers and dashes, vm_ip needs vm_gateway, and vm_mac looks like 02:AB:CD:EF:12:34."
 
     - name: Look for a VM with number {{ vm_id }}
       ansible.builtin.command: qm config {{ vm_id }}
@@ -88,17 +96,46 @@
               runcmd:
                 - systemctl enable --now qemu-guest-agent
 
+        # Ubuntu normally tells the router who it is with an ID made from its machine ID, which is new in
+        # every new VM, so the router would treat a recreated VM as a new device. Telling it to use the
+        # network card address (MAC) instead lets the router hand back the address it had before.
+        - name: Write the network settings (ask the router for an address, by MAC)
+          ansible.builtin.copy:
+            dest: "{{ network_file }}"
+            mode: "0644"
+            content: |
+              version: 2
+              ethernets:
+                eth0:
+                  match:
+                    macaddress: "{{ vm_mac_used | lower }}"
+                  set-name: eth0
+                  dhcp4: true
+                  dhcp-identifier: mac
+          when: not vm_ip
+
         - name: Copy your SSH key over
           ansible.builtin.copy:
             src: "{{ vm_ssh_key_file }}"
             dest: /root/.joyshare-vm-key.pub
             mode: "0600"
 
+        - name: Check no other VM here uses that network card address
+          ansible.builtin.shell: grep -ril 'virtio={{ vm_mac_used }}' /etc/pve/nodes/*/qemu-server/ || true
+          register: mac_users
+          changed_when: false
+          check_mode: false   # only reads, so it runs in --check too
+
+        - name: Stop if one does
+          ansible.builtin.assert:
+            that: mac_users.stdout == ''
+            fail_msg: "Another VM already uses {{ vm_mac_used }} ({{ mac_users.stdout }}). Pick another: -e vm_mac=02:..."
+
         - name: Make the VM
           ansible.builtin.command: >-
             qm create {{ vm_id }} --name {{ vm_name }} --ostype l26
             --cores {{ vm_cores }} --cpu host --memory {{ vm_memory }}
-            --net0 virtio,bridge={{ vm_bridge }} --scsihw virtio-scsi-single
+            --net0 virtio={{ vm_mac_used }},bridge={{ vm_bridge }} --scsihw virtio-scsi-single
             --agent enabled=1 --onboot 1 --serial0 socket --vga serial0
 
         - name: Give it Ubuntu as its disk
@@ -113,7 +150,7 @@
             qm set {{ vm_id }} --ide2 {{ disk_storage }}:cloudinit --boot order=scsi0
             --ciuser {{ vm_user }} --sshkeys /root/.joyshare-vm-key.pub
             --ipconfig0 {{ ('ip=' ~ vm_ip ~ ',gw=' ~ vm_gateway) if vm_ip else 'ip=dhcp' }}
-            --cicustom vendor=local:snippets/{{ vendor_file | basename }}
+            --cicustom vendor=local:snippets/{{ vendor_file | basename }}{{ '' if vm_ip else ',network=local:snippets/' ~ (network_file | basename) }}
 
         - name: Remove the copied key (the VM keeps its own copy)
           ansible.builtin.file:
@@ -158,10 +195,40 @@
         timeout: 300
       delegate_to: localhost
 
+    # A new VM has a new identity (SSH host key). Your Mac remembers the old one for this address and
+    # would refuse to connect, so swap it for the new one. Only for a VM made in this run.
+    - name: Forget the old VM's identity for this address
+      ansible.builtin.known_hosts:
+        name: "{{ vm_address }}"
+        state: absent
+      delegate_to: localhost
+      when: existing.rc != 0
+
+    - name: Read the new VM's identity
+      ansible.builtin.command: ssh-keyscan -t ed25519 {{ vm_address }}
+      register: vm_hostkey
+      changed_when: false
+      delegate_to: localhost
+      when: existing.rc != 0
+
+    - name: Remember it
+      ansible.builtin.known_hosts:
+        name: "{{ vm_address }}"
+        key: "{{ vm_hostkey.stdout_lines | select('match', '^' ~ vm_address) | first }}"
+      delegate_to: localhost
+      when: existing.rc != 0
+
+    - name: The address it had before (from inventory.ini)
+      ansible.builtin.set_fact:
+        vm_previous_address: "{{ hostvars[vm_name ~ '-vm']['ansible_host'] | default('') if (vm_name ~ '-vm') in hostvars else '' }}"
+
     - name: What's next
       ansible.builtin.debug:
         msg:
           - "VM {{ vm_id }} ({{ vm_name }}) runs at {{ vm_address }}. Sign in with: ssh {{ vm_user }}@{{ vm_address }}"
-          - "Add it to inventory.ini under [joyshare]:  {{ vm_name }}-vm ansible_host={{ vm_address }} ansible_user={{ vm_user }}"
+          - >-
+            {{ 'Same address as before, so inventory.ini is already right.' if vm_previous_address == vm_address
+               else ('The address CHANGED from ' ~ vm_previous_address ~ ' to ' ~ vm_address ~ ' (the router handed out a new one). In inventory.ini, change the line under [joyshare] to:  ' if vm_previous_address
+               else 'Add it to inventory.ini under [joyshare]:  ') ~ vm_name ~ '-vm ansible_host=' ~ vm_address ~ ' ansible_user=' ~ vm_user }}
           - "Then: ansible-playbook joyshare.yml -l {{ vm_name }}-vm   and on the computer that runs joyshare: ./joyshare move {{ vm_user }}@{{ vm_address }}"
           - "{{ 'Give it a fixed address: reserve ' ~ vm_address ~ ' for it in your router (or recreate it with -e vm_ip=...).' if not vm_ip else 'Its address is fixed.' }}"

@@ -7,6 +7,10 @@ vm_memory: 4096                 # MB
 vm_disk: 40G
 vm_storage: ""                  # where the disk goes; empty = local-lvm, local-zfs or local, whichever exists
 vm_bridge: vmbr0
+# The VM's network card address (MAC). Your router hands out addresses by MAC, so keeping it the same
+# means a recreated VM usually gets its old address back; if that address was given to something else,
+# the router just hands out another one. Empty = worked out from vm_name (same name, same MAC).
+vm_mac: ""
 vm_user: "{{ lookup('env', 'USER') }}"   # the user created in the VM (same name as on your Mac)
 # Your Mac's public SSH key, put into the VM so you (and Ansible) can sign in without a password.
 # The first of these that exists; docs/PROXMOX.md shows how to make id_ed25519_homelab.
@@ -16,3 +20,4 @@ vm_gateway: ""                  # needed with vm_ip, e.g. 192.168.1.1
 image_url: https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img
 image_file: /var/lib/vz/template/cache/ubuntu-24.04-cloudimg-amd64.img
 vendor_file: /var/lib/vz/snippets/joyshare-vm-vendor.yaml
+network_file: "/var/lib/vz/snippets/{{ vm_name }}-vm-network.yaml"
